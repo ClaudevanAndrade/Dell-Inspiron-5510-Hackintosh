@@ -1,3 +1,5 @@
+[English version](../en/docs/whateverxe-nvidia.md) | [Índice](../README.md)
+
 # Gráficos: WhateverXe + NVIDIA GeForce MX450
 
 ## Perfil de referência

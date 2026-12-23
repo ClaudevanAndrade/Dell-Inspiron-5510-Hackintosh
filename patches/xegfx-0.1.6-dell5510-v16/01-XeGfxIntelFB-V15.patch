@@ -1,0 +1,2016 @@
+diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
+index a6d1eef..e285142 100644
+--- a/kexts/XeGfxIntelFB/intelfb.cpp
++++ b/kexts/XeGfxIntelFB/intelfb.cpp
+@@ -17,6 +17,14 @@
+ #include <IOKit/IOLocks.h>
+ 
+ #include "xefb_colour.h"
++#include "xefb_hdmi_edid.h"
++#include "xefb_hdmi_clock.h"
++#include "xefb_hdmi_signal.h"
++#include "xefb_hdmi_mirror.h"
++#include "xefb_hdmi_modes.h"
++#include "xefb_hdmi_audio.h"
++#include "xefb_hdmi_surface.h"
++#include "xefb_hdmi_native.h"
+ #include "xifb_cdclk.h"
+ #include "xifb_guard.h"
+ #define XIFBLOG(fmt, ...) IOLog("XeGfxIntelFB: " fmt "\n", ##__VA_ARGS__)
+@@ -495,6 +503,157 @@ static const struct { uint32_t off; const char *name; } kXifbSleepRegs[] = {
+ 
+ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
++    bool fDellHdmiBoard = false; unsigned fDellHdmiPin = 0; char fDellHdmiResult[640] = {}; char fDellClockResult[320] = {}; char fDellSignalResult[320] = {}; char fDellMirrorResult[420] = {}; XeMirror::Session fDellMirrorSession; XeAudio::Session fDellAudioSession; XeEld::Data fDellAudioEld;
++    IOBufferMemoryDescriptor *fDellSurfaceBuf=nullptr;
++    IOService *fDellSurfaceResident=nullptr;
++    bool fDellSurfaceMapped=false;
++    uint64_t fDellSurfaceOff=0;
++    XeSurface::Trace fDellSurfaceTrace{};
++    // One publication per boot. Backing pages are never released while IOGraphics can map them.
++    XeGfxIntelHDMIFramebuffer *fDellNativeFb=nullptr;
++    XeGfxDellHDMINub *fDellNativeNub=nullptr;bool fDellNativeAnnounced=false;
++    bool fDellNativeAttempted=false;
++    bool fDellNativeHandoffUsed=false;
++    unsigned fDellNativeStatus=1;
++    uint32_t fDellNativeOffset=0;unsigned fDellNativeResumes=0,fDellMirrorLastReason=0;
++    bool dellNativeSwitch(uint32_t off) {
++        DellMirrorAccess io{fR};
++        if(!XeSurface::range(off,rd(XeSurface::A_LIVE))||
++           rd(XeSurface::B_LIVE)!=rd(XeSurface::A_LIVE)||
++           rd(XeSurface::B_SURF)!=rd(XeSurface::B_LIVE)||
++           rd(XeSurface::A_STRIDE)!=0x78||rd(XeSurface::B_STRIDE)!=0x78||
++           rd(XeSurface::B_CTL)!=0x84000008u||!(rd(XeSurface::HPD)&0x20000u))return false;
++        io.write(XeSurface::B_SURF,off);
++        return XeSurface::waitLive(io,off);
++    }
++    bool dellSurfaceRelease() {
++        if(fDellSurfaceMapped){
++            const OSSymbol *fn=OSSymbol::withCStringNoCopy("xgScanoutUnmap");int err=ENXIO;
++            const bool ok=fn&&fDellSurfaceResident&&fDellSurfaceResident->callPlatformFunction(fn,false,
++                (void *)(uintptr_t)fDellSurfaceOff,nullptr,nullptr,&err)==kIOReturnSuccess&&!err;
++            if(fn)fn->release();
++            if(!ok){fDellSurfaceTrace.status=XeSurface::UnmapFailed;return false;}
++            fDellSurfaceMapped=false;
++        }
++        if(fDellSurfaceResident){fDellSurfaceResident->release();fDellSurfaceResident=nullptr;}
++        if(fDellSurfaceBuf){fDellSurfaceBuf->complete();fDellSurfaceBuf->release();fDellSurfaceBuf=nullptr;}
++        fDellSurfaceOff=0;return true;
++    }
++    bool dellSurfaceAllocate() {
++        if(fDellSurfaceBuf||fDellSurfaceMapped)return false;
++        fDellSurfaceBuf=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++           kIODirectionInOut|kIOMemoryPhysicallyContiguous|kIOMapWriteCombineCache,
++           XeSurface::BYTES,0x7ffffff000ull);
++        if(!fDellSurfaceBuf)return false;
++        if(fDellSurfaceBuf->prepare()!=kIOReturnSuccess){
++            fDellSurfaceBuf->release();fDellSurfaceBuf=nullptr;return false;
++        }
++        auto *px=(volatile uint32_t*)fDellSurfaceBuf->getBytesNoCopy();
++        if(!px||fDellSurfaceBuf->getLength()<XeSurface::BYTES){dellSurfaceRelease();return false;}
++        for(unsigned y=0;y<XeSurface::HEIGHT;++y)for(unsigned x=0;x<XeSurface::WIDTH;++x)
++            px[y*XeSurface::WIDTH+x]=XeSurface::pixel(x,y);
++        __asm__ __volatile__("sfence" ::: "memory");
++        const unsigned n=XeSurface::BYTES/4096;
++        auto *pg=(uint64_t *)IOMalloc(size_t(n)*8);
++        if(!pg){dellSurfaceRelease();return false;}
++        bool good=true;
++        for(unsigned i=0;i<n&&good;++i){IOByteCount len=0;
++            pg[i]=fDellSurfaceBuf->getPhysicalSegment(IOByteCount(i)<<12,&len,kIOMemoryMapperNone);
++            good=pg[i]&&!(pg[i]&0xfffu)&&len>=4096;}
++        if(good)if(OSDictionary *d=serviceMatching("XeGfxResident")){fDellSurfaceResident=copyMatchingService(d);d->release();}
++        const OSSymbol *fn=OSSymbol::withCStringNoCopy("xgScanoutMap");
++        struct {unsigned long long off;int err;} out={0,ENXIO};
++        const bool mapped=good&&fn&&fDellSurfaceResident&&fDellSurfaceResident->callPlatformFunction(
++            fn,false,pg,(void *)(uintptr_t)n,(void *)(uintptr_t)0xff,&out)==kIOReturnSuccess&&!out.err;
++        if(fn)fn->release();IOFree(pg,size_t(n)*8);
++        if(!mapped){dellSurfaceRelease();return false;}
++        fDellSurfaceMapped=true;fDellSurfaceOff=out.off;
++        if(!XeSurface::range(out.off,rd(0x701ac))){dellSurfaceRelease();return false;}
++        return true;
++    }
++    thread_call_t fDellMirrorCall=nullptr;
++    bool fDellMirrorHeld=false,fDellMirrorBlocked=false,fDellMirrorUnloading=false;
++    unsigned fDellMirrorTransitions=0;
++    uint32_t fDellMirrorAp=0,fDellMirrorAc=0,fDellMirrorNp=0,fDellMirrorNc=0,fDellMirrorWm=0;
++    struct DellMirrorAccess {
++        volatile uint32_t *r;
++        uint32_t read(uint32_t o){return r[o/4];}
++        void write(uint32_t o,uint32_t v){r[o/4]=v;}
++        void delay(){IOSleep(1);}
++        void pause(){IOSleep(100);}
++    };
++    // All session/transition ownership uses fPowerLock. No lock held while idle.
++    bool dellMirrorMove(uint32_t p,uint32_t c) {
++        if(!fCurLock)return false;
++        IOInterruptState is=IOSimpleLockLockDisableInterrupt(fCurLock);
++        wr(XIFB_P1_BUF,p);wr(XIFB_CUR_BUF,c);
++        wr(XIFB_P1_SURF,rd(XIFB_P1_SURF));wr(XIFB_CUR_BASE,rd(XIFB_CUR_BASE));
++        IOSimpleLockUnlockEnableInterrupt(fCurLock,is);
++        return framesRun()&&rd(XIFB_P1_BUF)==p&&rd(XIFB_CUR_BUF)==c;
++    }
++    void dellMirrorRecord(uint32_t reason) {
++        fDellMirrorLastReason=reason;
++        const auto &t=fDellMirrorSession.t;
++        snprintf(fDellMirrorResult,sizeof fDellMirrorResult,
++          "HDMI-V6 mirror state=%s status=%u reason=%u phase=%u pll=%08x pipe=%08x port=%08x surf=%08x live=%08x wm=%08x ddbA=%08x cursorA=%08x movedA=%08x movedCursor=%08x post=%08x hdmi=%u pcm48=%u link=%08x dip=%08x",
++          fDellMirrorBlocked?"blocked":fDellMirrorSession.running?"active":"idle",
++          t.status,reason,t.phase,t.pll,t.pipe,t.port,t.surf,t.live,fDellMirrorWm,fDellMirrorAp,fDellMirrorAc,fDellMirrorNp,fDellMirrorNc,t.post,t.hdmi,t.pcm,t.link,t.dip);
++    }
++    bool dellMirrorStopLocked(uint32_t reason) {
++        // Only an explicit, bounded handoff may preserve the logical connection.
++        // Physical B shutdown, DDB restore, flip release and all error guards still execute.
++        if(fDellNativeFb && (reason!=12 || fDellMirrorBlocked ||
++           !fDellSurfaceMapped || !fDellSurfaceBuf || !(rd(XeSurface::HPD)&0x20000u) ||
++           !fDellNativeFb->holdHandoff()))fDellNativeFb->setOnline(false);
++        if(fDellMirrorBlocked)return false;
++        if(!fDellMirrorHeld)return true;
++        if(fDellMirrorCall)thread_call_cancel(fDellMirrorCall);
++        DellMirrorAccess io{fR};
++        if(fDellAudioSession.dirty&&!XeAudio::restore(io,fDellAudioSession)){
++            fDellMirrorBlocked=true;fDellMirrorSession.t.status=XeMirror::CleanupFailed;
++            if(fDellNativeFb)fDellNativeFb->setOnline(false);
++            dellMirrorRecord(reason);XIFBLOG("HDMI V7 audio cleanup failed: reboot required");return false;
++        }
++        if(fDellMirrorSession.dirty)XeMirror::finish(io,fDellMirrorSession);
++        if(fDellMirrorSession.failed||fDellMirrorSession.dirty||
++           (rd(0x71180)&(1u<<31))||(rd(0x71008)&0xc0000000u)||rd(0x7127c)!=0||
++           !dellMirrorMove(fDellMirrorAp,fDellMirrorAc)){
++            fDellMirrorBlocked=true;fDellMirrorSession.t.status=XeMirror::CleanupFailed;
++            if(fDellNativeFb)fDellNativeFb->setOnline(false);
++            dellMirrorRecord(reason);XIFBLOG("HDMI V5 cleanup failed: reboot required");return false;
++        }
++        if(fDellSurfaceMapped&&!fDellNativeFb)dellSurfaceRelease(); // published framebuffer remains pinned
++        fDellMirrorHeld=false;scanoutHold(false,"");
++        // Require an actual EDID and clock check before each subsequent activation.
++        fDellHdmiResult[0]=0;fDellClockResult[0]=0;
++        dellMirrorRecord(reason);return true;
++    }
++    void dellMirrorSchedule() {
++        uint64_t dl;clock_interval_to_deadline(250,1000000,&dl);
++        thread_call_enter_delayed(fDellMirrorCall,dl);
++    }
++    static void dellMirrorWatch(thread_call_param_t me_,thread_call_param_t) {
++        auto *me=(XeGfxIntelFramebuffer*)me_;
++        IOLockLock(me->fPowerLock);
++        if(me->fDellMirrorSession.running&&!me->fDellMirrorBlocked&&!me->fDellMirrorUnloading) {
++            DellMirrorAccess io{me->fR};auto st=XeMirror::health(io,me->fDellMirrorSession,me->fDellNativeOffset?me->fDellNativeOffset:0xffffffffu);
++            if(st==XeMirror::OK &&
++               (me->rd(XIFB_P1_BUF)!=me->fDellMirrorNp||me->rd(XIFB_CUR_BUF)!=me->fDellMirrorNc||
++                (me->rd(XIFB_PIPE_STATUS)&(1u<<31))||(me->rd(0x71058)&(1u<<31))||
++                me->fPanelOff||me->fWsAsleep||me->fPwrState!=2||!me->fFlipHold))st=XeMirror::PlaneFailed;
++            if(st!=XeMirror::OK){me->fDellMirrorSession.t.status=st;me->dellMirrorStopLocked(11);}
++            else me->dellMirrorSchedule();
++        }
++        IOLockUnlock(me->fPowerLock);
++    }
++    // A scoped transition blocks starts across the original callbacks, including nested ones.
++    struct DellMirrorTransition {
++        XeGfxIntelFramebuffer *f;bool ok=true;
++        DellMirrorTransition(XeGfxIntelFramebuffer *me,bool relevant=true):f(relevant&&me->fDellHdmiBoard&&me->fPowerLock?me:nullptr) {
++            if(f){IOLockLock(f->fPowerLock);++f->fDellMirrorTransitions;ok=f->dellMirrorStopLocked(12);IOLockUnlock(f->fPowerLock);}
++        }
++        ~DellMirrorTransition(){if(f){IOLockLock(f->fPowerLock);--f->fDellMirrorTransitions;IOLockUnlock(f->fPowerLock);}}
++    };
+     uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0, fMmW = 0, fMmH = 0;
+     IOMemoryMap *fMmio = nullptr; volatile uint32_t *fR = nullptr;
+     IOBufferMemoryDescriptor *fCurMem = nullptr; IOMemoryMap *fCurMap = nullptr; uint32_t *fCurKva = nullptr;
+@@ -691,6 +850,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     // Both planes take the new levels at the next vblank. Level 0 stays the firmware's: it already allows for the memory
+     // changing speed. The last two registers of display 13 and later are not levels, so only fWmLevels are written
+     IOReturn powerSet(uint32_t v) {
++        DellMirrorTransition mirror(this);if(!mirror.ok)return kIOReturnIOError;
+         if ((v & ~XIFB_PW_KNOWN) || !fPowerLock) return kIOReturnBadArgument;
+         if (((v & XIFB_PW_WM) && !fWmTop) || ((v & XIFB_PW_MEMUP) && !isDisplay12()) || ((v & XIFB_PW_DCPR) && isMtl())) return kIOReturnUnsupported;
+         if ((v & XIFB_PW_DMC) && !(fPower & XIFB_PW_DMC) && !xifbDmcFw(fDevice)) return kIOReturnUnsupported;
+@@ -1023,6 +1183,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     }
+     bool fRefclkSet = false; uint32_t fRefclkSaved = 0, fRefclkCount = 0, fRefclkRead = 0;
+     void refclkSet(bool on) {
++        DellMirrorTransition mirror(this);if(!mirror.ok)return;
+         if (!fPowerLock) return;
+         IOLockLock(fPowerLock);
+         if (on && !fRefclkSet && (fPower & XIFB_PW_DC9)) dc9Down();
+@@ -1038,6 +1199,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+         IOLockUnlock(fPowerLock);
+     }
+     void panelSet(bool down) {
++        DellMirrorTransition mirror(this);if(!mirror.ok)return;
+         if (!fPowerLock) return;
+         IOLockLock(fPowerLock);
+         if (down) panelDown(); else panelUp();
+@@ -1219,6 +1381,13 @@ public:
+     static int powerCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
+     static int powerInfoCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
+     static int regCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiEdidCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiClockCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiSignalCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiMirrorCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiAudioCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiSurfaceCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
++    static int hdmiNativeCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
+     static int panelTestCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
+ private:
+     void powerStart();
+@@ -1341,12 +1510,14 @@ public:
+         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - fDiagDownAt, &ns); return (uint32_t)(ns / 1000000);
+     }
+     IOReturn powerStateWillChangeTo(IOPMPowerFlags flags, unsigned long st, IOService *dev) override {
++        DellMirrorTransition mirror(this);
+         if (st < 2) fDiagDownAt = mach_absolute_time();
+         fDiagWillFlags = (uint32_t)flags; fDiagWillState = (uint32_t)st; fDiagWillMs = 0;
+         XIFBLOG("power: will change to %lu, flags %08lx (usable %d)", st, (unsigned long)flags, !!(flags & kIOPMDeviceUsable));
+         return IONDRVFramebuffer::powerStateWillChangeTo(flags, st, dev);
+     }
+     IOReturn setPowerState(unsigned long ord, IOService *dev) override {
++        DellMirrorTransition mirror(this);
+         if (ord < 2) XIFBLOG("power: setPowerState %lu, %u ms after will-change", ord, sinceDownMs());
+         if (ord < 2 && fPwrState == 2 && fDownCall && gDownWaitMs > 0 && !fWsAsleep) {
+             fDownOrd = ord; fDownDev = dev;
+@@ -1357,6 +1528,7 @@ public:
+         return powerBody(ord, dev);
+     }
+     IOReturn powerBody(unsigned long ord, IOService *dev) {
++        DellMirrorTransition mirror(this);
+         const bool down = ord < 2 && fPwrState == 2, up = ord == 2 && fPwrState < 2;
+         if (down) scanoutHold(true, "display sleep");
+         if (fSleepOn && fR) {
+@@ -1766,16 +1938,24 @@ private:
+     int vbtMinBrightness(IOPCIDevice *pci) {
+         const uint32_t asls = pci ? pci->configRead32(0xfc) : 0;
+         if (!asls || asls == ~0u || (asls & 0xfff)) return -1;
+-        const uint32_t rs = 8192; int min = -1;
++        const uint32_t rs = 8192; int min = -1; bool rawVbt = false;
+         uint8_t *r = (uint8_t *)IOMalloc(rs); if (!r) return -1;
+         if (physCopy(asls, r, rs) && !memcmp(r, "IntelGraphicsMem", 16)) {
+             const uint32_t major = r[0x17], minor = r[0x16], n = xifbLe(r + 0x3c2, 4);
+             uint64_t pa = (uint64_t)xifbLe(r + 0x3be, 4) << 32 | xifbLe(r + 0x3ba, 4);
+             if (major >= 2 && (xifbLe(r + 0x58, 4) & 4) && pa && n >= 64 && n <= (1u << 20)) {
+                 if (major > 2 || minor >= 1) pa += asls;             // 2.0 gives a physical address, later ones an offset
+-                if (uint8_t *v = (uint8_t *)IOMalloc(n)) { if (physCopy(pa, v, n)) min = xifbVbtMinBrightness(v, n); IOFree(v, n); }
++                if (uint8_t *v = (uint8_t *)IOMalloc(n)) {
++                    if (physCopy(pa, v, n)) {
++                        min = xifbVbtMinBrightness(v, n);
++                        rawVbt = n >= 48 && !memcmp(v, "$VBT", 4);
++                        if (fDellHdmiBoard && rawVbt) fDellHdmiPin = XeHDMI::vbtPin(v, n);
++                    }
++                    IOFree(v, n);
++                }
+             }
+             if (min < 0) min = xifbVbtMinBrightness(r + 0x400, 0x1800);
++            if (fDellHdmiBoard && !rawVbt) fDellHdmiPin = XeHDMI::vbtPin(r + 0x400, 0x1800);
+         }
+         IOFree(r, rs);
+         return min;
+@@ -1823,6 +2003,7 @@ public:
+         return kIOReturnSuccess;
+     }
+     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
++        DellMirrorTransition mirror(this);if(!mirror.ok)return kIOReturnIOError;
+         uint32_t m;
+         if (!modesOn()) return IONDRVFramebuffer::setDisplayMode(id, depth);
+         return modeOf(id, &m) ? modeSet(m) : kIOReturnUnsupportedMode;
+@@ -1986,6 +2167,8 @@ public:
+         XIFBLOG("scanout flip: back to the GOP surface %08x for %s, %s after %d ms", surf, why, i < 50 ? "live" : "NOT live", i);
+     }
+     IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
++        DellMirrorTransition mirror(this,(attr==kIOWindowServerActiveAttribute && ((value&0xf)==kIOWSAA_Sleep||(value&0xf)==5)) ||
++           ((attr==kIOPowerStateAttribute||attr==kIODriverPowerAttribute)&&value<2));
+         if (fBlPeriod && attr == XIFB_ATTR_BKSV) return kIOReturnSuccess;   // "commit": the PWM already holds the level
+         if (attr == kIOWindowServerActiveAttribute) {                       // state in bits 3:0: 4 sleep, 5 hibernate
+             const uint32_t st = (uint32_t)value & 0xf;
+@@ -2073,7 +2256,11 @@ public:
+     }
+     bool start(IOService *provider) override {
+         xifbGuardCount();
+-        if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) fDevice = d->configRead16(kIOPCIConfigDeviceID);
++        if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) {
++            fDevice = d->configRead16(kIOPCIConfigDeviceID);
++            fDellHdmiBoard = fDevice == 0x9a49 && d->configRead8(8) == 3 &&
++                d->configRead32(0x2c) == 0x0b241028u;
++        }
+         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
+         if (!provider->getProperty("model")) {
+             IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+@@ -2131,6 +2318,10 @@ public:
+         }
+         fCurWanted = curAlloc(); curArm();
+         blSetup(OSDynamicCast(IOPCIDevice, provider));
++        if (fDellHdmiBoard) {
++            setProperty("XeFBDellHDMIVbtPin", fDellHdmiPin, 32);
++            XIFBLOG("HDMI V1: firmware DDI B DDC pin %u (0=not admitted)", fDellHdmiPin);
++        }
+         modeSetup();
+         if (fR) { wmSetup(); hidpiSetup(); }
+         // XeGfxAGDC announces the pipe's colour stages where this says so: displays 12 and 13, whose tables colourWrite()
+@@ -2141,6 +2332,17 @@ public:
+         if (!fVblLock) fVblLock = IOLockAlloc();
+         return IONDRVFramebuffer::start(provider);
+     }
++    void stop(IOService *provider) override {
++        if(fDellHdmiBoard&&fPowerLock){
++            IOLockLock(fPowerLock);fDellMirrorUnloading=true;dellMirrorStopLocked(13);IOLockUnlock(fPowerLock);
++            if(fDellMirrorCall){
++                thread_call_cancel(fDellMirrorCall);
++                while(!thread_call_free(fDellMirrorCall)){thread_call_cancel(fDellMirrorCall);IOSleep(5);}
++                IOLockLock(fPowerLock);fDellMirrorCall=nullptr;IOLockUnlock(fPowerLock);
++            }
++        }
++        IONDRVFramebuffer::stop(provider);
++    }
+     bool hasDDCConnect(IOIndex ci) override { return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
+     IOReturn getDDCBlock(IOIndex ci, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *len) override {
+         if (!fEdidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
+@@ -2311,6 +2513,416 @@ int XeGfxIntelFramebuffer::regCtl(struct sysctl_oid *oidp, void *arg1, int arg2,
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xefb_reg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, XeGfxIntelFramebuffer::regCtl, "I",
+             "read one display register: write its offset, read the value");
++// Only a root write of the exact string "probe" initiates DDC.
++    // Reads (including sysctl -a) return cached data, with no hardware access.
++int XeGfxIntelFramebuffer::hdmiEdidCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[640] = {}; uint8_t edid[256] = {}; unsigned n=0;
++    XeGfxIntelFramebuffer *f=gFb;
++    if (!f || !f->fR || !f->fPowerLock || !f->fDellHdmiBoard) return ENXIO;
++    if (req->newptr) {
++        char command[6] = {};
++        if (req->newlen != 5 && req->newlen != 6) return EINVAL;
++        const int err=SYSCTL_IN(req,command,req->newlen);
++        if (err) return err;
++        if (memcmp(command,"probe",5) || command[5]) return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    if(req->newptr&&(f->fDellMirrorHeld||f->fDellMirrorBlocked||f->fDellMirrorTransitions||f->fDellMirrorUnloading)){
++        IOLockUnlock(f->fPowerLock);return EBUSY;
++    }
++    if (!req->newptr) {
++        if (f->fDellHdmiResult[0]) strlcpy(out,f->fDellHdmiResult,sizeof out);
++        else snprintf(out,sizeof out,"HDMI-V1 not-run pin=%u",f->fDellHdmiPin);
++        IOLockUnlock(f->fPowerLock);
++        return SYSCTL_OUT(req,out,strlen(out)+1);
++    }
++    f->fDellClockResult[0]=0;
++    XeHDMI::Result result=XeHDMI::Busy;
++    const uint32_t a=f->rd(0x70008),b=f->rd(0x71008),port=f->rd(0x64100),well=f->rd(0x45404);
++    if (!f->fPanelOff && f->fPwrState==2 && a!=~0u && b!=~0u && port!=~0u && well!=~0u &&
++        (a & (1u<<31)) && !(b & (1u<<31)) && !(port & (1u<<31)) && (well&3)==3) {
++        struct Access {
++            volatile uint32_t *r;
++            uint32_t read(uint32_t o) { return r[o/4]; }
++            void write(uint32_t o,uint32_t v) { r[o/4]=v; }
++            void delay() { IOSleep(1); }
++        } io{f->fR};
++        result=XeHDMI::edid(io,f->fDellHdmiPin,edid,n);
++    }
++    unsigned used=(unsigned)snprintf(out,sizeof out,"HDMI-V1 status=%u pin=%u bytes=%u edid=",
++        (unsigned)result,f->fDellHdmiPin,n);
++    for (unsigned i=0;i<n && used+2<sizeof out;++i)
++        used+=(unsigned)snprintf(out+used,sizeof out-used,"%02x",(unsigned)edid[i]);
++    strlcpy(f->fDellHdmiResult,out,sizeof f->fDellHdmiResult);
++    IOLockUnlock(f->fPowerLock);
++    return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_edid, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    nullptr, 0, XeGfxIntelFramebuffer::hdmiEdidCtl, "A", "Dell 5510 HDMI V1 explicit bounded DDC EDID probe");
++// Explicit, momentary DPLL1 lock test. Restores before returning.
++int XeGfxIntelFramebuffer::hdmiClockCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[320] = {};
++    XeGfxIntelFramebuffer *f=gFb;
++    if (!f || !f->fR || !f->fPowerLock || !f->fDellHdmiBoard || f->fDellHdmiPin!=2) return ENXIO;
++    if (req->newptr) {
++        char command[6] = {};
++        if (req->newlen != 5 && req->newlen != 6) return EINVAL;
++        int err=SYSCTL_IN(req,command,req->newlen);
++        if(err) return err;
++        if(memcmp(command,"probe",5)||command[5])return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    if(req->newptr&&(f->fDellMirrorHeld||f->fDellMirrorBlocked||f->fDellMirrorTransitions||f->fDellMirrorUnloading)){
++        IOLockUnlock(f->fPowerLock);return EBUSY;
++    }
++    if(!req->newptr) {
++        if(f->fDellClockResult[0])strlcpy(out,f->fDellClockResult,sizeof out);
++        else strlcpy(out,"HDMI-V2 clock not-run",sizeof out);
++    } else {
++        XeClock::Trace t;
++        if(!f->fPanelOff && f->fPwrState==2 && XeModes::accepts(f->fDellHdmiResult)) {
++            struct Access {
++                volatile uint32_t *r;
++                uint32_t read(uint32_t o) { return r[o/4]; }
++                void write(uint32_t o,uint32_t v) { r[o/4]=v; }
++                void delay() { IOSleep(1); }
++            } io{f->fR};
++            t=XeClock::run(io,85500);
++        }
++        snprintf(out,sizeof out,"HDMI-V2 clock status=%u cfg0=%08x cfg1=%08x old0=%08x old1=%08x powered=%08x locked=%08x final=%08x",
++            t.status,t.cfg0,t.cfg1,t.saved0,t.saved1,t.powered,t.locked,t.final);
++        strlcpy(f->fDellClockResult,out,sizeof f->fDellClockResult);
++    }
++    IOLockUnlock(f->fPowerLock);
++    return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_clock, CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,XeGfxIntelFramebuffer::hdmiClockCtl,"A","Dell 5510 HDMI V2 isolated DPLL1 lock probe");
++// Explicit eight-second white field on the external pipe. No GPU surface.
++int XeGfxIntelFramebuffer::hdmiSignalCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[320]={};
++    XeGfxIntelFramebuffer *f=gFb;
++    if(!f||!f->fR||!f->fPowerLock||!f->fDellHdmiBoard||f->fDellHdmiPin!=2)return ENXIO;
++    if(req->newptr){
++        char command[6]={};
++        if(req->newlen!=5&&req->newlen!=6)return EINVAL;
++        int err=SYSCTL_IN(req,command,req->newlen);
++        if(err)return err;
++        if(memcmp(command,"probe",5)||command[5])return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    if(req->newptr&&(f->fDellMirrorHeld||f->fDellMirrorBlocked||f->fDellMirrorTransitions||f->fDellMirrorUnloading)){
++        IOLockUnlock(f->fPowerLock);return EBUSY;
++    }
++    if(!req->newptr) {
++        if(f->fDellSignalResult[0])strlcpy(out,f->fDellSignalResult,sizeof out);
++        else strlcpy(out,"HDMI-V3 signal not-run",sizeof out);
++    } else {
++        XeSignal::Trace t;
++        static const char prior[]="HDMI-V2 clock status=0 cfg0=009401d3 cfg1=00000520";
++        if(!f->fPanelOff && f->fPwrState==2 && !strncmp(f->fDellClockResult,prior,sizeof prior-1) &&
++           !f->fDellSignalResult[0] && !strcmp(f->fDellHdmiResult,"HDMI-V1 status=0 pin=2 bytes=256 edid=00ffffffffffff004c2d7a060000000032130103801009780aee91a3544c99260f5054bdee0001010101010101010101010101010101662150b051001b3040703600a05a0000001e011d007251d01e206e285500a05a0000001e000000fd00184b1a4417000a202020202020000000fc0053414d53554e470a20202020200143020323f14b841305140312101f2021222309070783010000e2000f67030c001000b82d011d00bc52d01e20b8285540a05a0000001e011d8018711c1620582c2500a05a0000009e011d80d0721c1620102c2580a05a0000009e8c0ad08a20e02d10103e9600a05a000000180000000000000000000000000000000000000000dc")) {
++            struct Access {
++                volatile uint32_t *r;
++                uint32_t read(uint32_t o){return r[o/4];}
++                void write(uint32_t o,uint32_t v){r[o/4]=v;}
++                void delay(){IOSleep(1);}
++                void pause(){IOSleep(100);}
++            } io{f->fR};
++            t=XeSignal::run(io);
++        }
++        snprintf(out,sizeof out,"HDMI-V3 signal status=%u phase=%u pll=%08x well=%08x pipe=%08x port=%08x line1=%08x line2=%08x post=%08x",
++          t.status,t.phase,t.pll,t.well,t.pipe,t.port,t.line1,t.line2,t.post);
++        if(!f->fDellSignalResult[0])strlcpy(f->fDellSignalResult,out,sizeof f->fDellSignalResult);
++        else strlcpy(out,f->fDellSignalResult,sizeof out); // one attempt per boot
++    }
++    IOLockUnlock(f->fPowerLock);
++    return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_signal, CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,XeGfxIntelFramebuffer::hdmiSignalCtl,"A","Dell 5510 HDMI V3 bounded white field");
++// Explicit persistent GOP mirror; automatic cleanup on unplug, power/mode transitions or fetch error.
++int XeGfxIntelFramebuffer::hdmiMirrorCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[420]={},command[7]={};
++    auto *f=gFb;
++    if(!f||!f->fR||!f->fPowerLock||!f->fDellHdmiBoard||f->fDellHdmiPin!=2||!f->fDellMirrorCall)return ENXIO;
++    if(req->newptr){
++        if(req->newlen<4||req->newlen>7)return EINVAL;
++        int err=SYSCTL_IN(req,command,req->newlen);if(err)return err;
++        if(strcmp(command,"start")&&strcmp(command,"stop")&&strcmp(command,"resume"))return EINVAL;
++        const size_t len=strlen(command);
++        if(req->newlen!=len&&req->newlen!=len+1)return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    const bool resume=req->newptr&&!strcmp(command,"resume");
++    if(resume){
++        auto *fb=f->fDellNativeFb;
++        auto *nub=f->fDellNativeNub;
++        if(!fb||!nub||!f->fDellNativeAttempted||f->fDellNativeStatus!=0||
++           f->fDellMirrorLastReason!=12||f->fDellNativeResumes||
++           f->fDellMirrorHeld||f->fDellMirrorBlocked||f->fDellMirrorSession.dirty||
++           !f->fDellSurfaceMapped||!f->fDellSurfaceBuf||!f->fDellNativeOffset||
++           f->fDellNativeOffset!=f->fDellSurfaceOff||!fb->clients()||!fb->enables()||
++           !fb->opened()||!fb->connRegs()||nub->getPowerState()!=1||fb->getPowerState()!=1){
++            IOLockUnlock(f->fPowerLock);return EBUSY;
++        }
++    }
++    if(req->newptr&&!strcmp(command,"stop")){
++        f->dellMirrorStopLocked(0);
++    }else if(req->newptr&&!f->fDellMirrorHeld&&!f->fDellMirrorBlocked&&
++              (resume||(!strcmp(command,"start")&&!f->fDellNativeAttempted))){
++        f->fDellMirrorSession=XeMirror::Session{};f->fDellAudioEld=XeEld::Data{};uint32_t reason=0;bool native=false,pcm=false;
++        f->fDellMirrorAp=f->fDellMirrorAc=f->fDellMirrorNp=f->fDellMirrorNc=f->fDellMirrorWm=0;
++        static const char prior[]="HDMI-V2 clock status=0 cfg0=009401d3 cfg1=00000520";
++        do{
++            reason=1;
++            if(f->fDellMirrorTransitions||f->fDellMirrorUnloading||f->fDiagWillState<2||
++               !XeModes::accepts(f->fDellHdmiResult)||strncmp(f->fDellClockResult,prior,sizeof prior-1)||
++               f->fPanelOff||f->fPwrState!=2||f->fWsAsleep||f->fBlank||f->fPower!=0)break;
++            reason=2;
++            if(f->fFlipped||f->fFlipHold||f->fBig||f->fMode||!f->fGopMap||
++               f->fBasePi.activeWidth!=1920||f->fBasePi.activeHeight!=1080||f->fBasePi.bytesPerRow!=7680||
++               f->fBasePi.bitsPerPixel!=32||f->fGopMap->getLength()<7680u*1080u)break;
++            reason=3;
++            if(!f->fCurReady||!f->fCurDdb||!f->fCurLock||!f->fWmLevels||!f->fLat[0]||f->fSagvUs>100)break;
++            const XifbWm w=xifbWmLevel(1920,2200,148500,f->fLat[0]+f->fSagvUs+2,31);
++            if(!w.need||w.need>992)break;
++            f->fDellMirrorWm=xifbWmReg(w);
++            reason=4;
++            if((f->rd(0x71008)|f->rd(0x72008)|f->rd(0x73008))&0xc0000000u)break;
++            if(!(f->rd(0x45008)&(1u<<30))||!(f->rd(0x44fe8)&(1u<<30))||f->rd(0x45504)!=0)break;
++            bool only=true;for(unsigned j=1;j<7;++j)if(f->rd(0x70180+0x100*j)&(1u<<31))only=false;
++            if(!only)break;
++            f->fDellMirrorAp=f->rd(XIFB_P1_BUF);f->fDellMirrorAc=f->rd(XIFB_CUR_BUF);
++            if(!XeMirror::ddbPlan(f->fDellMirrorAp,f->fDellMirrorAc,f->fDellMirrorNp,f->fDellMirrorNc))break;
++            {
++                uint8_t fresh[256]={},cached[256]={};unsigned n=0,m=0;
++                XeGfxIntelFramebuffer::DellMirrorAccess io{f->fR};reason=14;
++                if(!XeModes::decode(f->fDellHdmiResult,cached,m)||XeHDMI::edid(io,f->fDellHdmiPin,fresh,n)!=XeHDMI::OK||
++                   n!=m||memcmp(fresh,cached,n)||!XeModes::supports(fresh,n))break;
++                if(resume&&!f->fDellNativeFb->sameEdid(fresh,n)){reason=19;break;}
++                native=XeModes::hdmiSink(fresh,n);pcm=XeModes::pcm48(fresh,n);
++                if(native&&pcm&&!XeEld::make(fresh,n,f->fDellAudioEld))pcm=false;
++            }
++            f->scanoutHold(true,"HDMI continuous mirror");
++            reason=5;
++            const uint32_t surf=f->rd(XIFB_P1_SURF),stride=f->rd(XIFB_P1_STRIDE);
++            if(f->fFlipped||!f->fFlipHold||surf!=f->fGopSurf||stride!=f->fGopStride||
++               f->rd(0x701ac)!=surf||(surf&0xfff)||stride!=0x78||
++               f->rd(XIFB_P1_CTL)!=0x84000008u||f->rd(XIFB_P1_SIZE)!=0x0437077fu||
++               f->rd(XIFB_P1_OFFSET)!=0){f->scanoutHold(false,"");break;}
++            f->fDellMirrorHeld=true;reason=6;if(resume)++f->fDellNativeResumes;
++            if(f->dellMirrorMove(f->fDellMirrorNp,f->fDellMirrorNc)&&!(f->rd(XIFB_PIPE_STATUS)&(1u<<31))){
++                XeGfxIntelFramebuffer::DellMirrorAccess io{f->fR};reason=0;
++                XeMirror::begin(io,f->fDellMirrorSession,surf,stride,f->fDellMirrorWm,native,pcm);
++            }
++            if(f->fDellMirrorSession.running){
++                if(resume){
++                    DellMirrorAccess io{f->fR};
++                    // A and B were initially mirrored during link setup; switch only B to the pinned surface
++                    // before allowing the watchdog or the display's connection callback to see it online.
++                    if(XeMirror::health(io,f->fDellMirrorSession)!=XeMirror::OK||
++                       !f->dellNativeSwitch(f->fDellNativeOffset)||
++                       XeMirror::health(io,f->fDellMirrorSession,f->fDellNativeOffset)!=XeMirror::OK){
++                        reason=20;f->fDellMirrorSession.t.status=XeMirror::PlaneFailed;
++                        f->dellMirrorStopLocked(reason);break;
++                    }
++                    f->fDellNativeFb->setOnline(true);
++                }
++                f->dellMirrorSchedule();break;
++            }
++            f->dellMirrorStopLocked(reason);
++        }while(false);
++        f->dellMirrorRecord(reason);
++    }
++    if(f->fDellMirrorResult[0])strlcpy(out,f->fDellMirrorResult,sizeof out);
++    else strlcpy(out,"HDMI-V6 mirror not-run",sizeof out);
++    IOLockUnlock(f->fPowerLock);
++    return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_mirror, CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,XeGfxIntelFramebuffer::hdmiMirrorCtl,"A","Dell 5510 HDMI V6 native AVI GCP mirror");
++// Independent audio probe. Always stop the audio transaction before stopping B video.
++int XeGfxIntelFramebuffer::hdmiAudioCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[240]={},cmd[7]={};auto *f=gFb;
++    if(!f||!f->fPowerLock||!f->fR||!f->fDellHdmiBoard||f->fDellHdmiPin!=2)return ENXIO;
++    if(req->newptr){
++        if(req->newlen<4||req->newlen>6)return EINVAL;
++        int err=SYSCTL_IN(req,cmd,req->newlen);if(err)return err;
++        if(strcmp(cmd,"start")&&strcmp(cmd,"stop"))return EINVAL;
++        const size_t n=strlen(cmd);if(req->newlen!=n&&req->newlen!=n+1)return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    auto &s=f->fDellAudioSession;
++    if(req->newptr&&!strcmp(cmd,"start")){
++        if(f->fDellNativeAttempted||f->fDellMirrorBlocked||f->fDellMirrorTransitions||f->fDellMirrorUnloading||!f->fDellMirrorSession.running||
++           !f->fDellMirrorSession.native||!f->fDellMirrorSession.t.pcm||!f->fDellAudioEld.len){
++            IOLockUnlock(f->fPowerLock);return EBUSY;
++        }
++        DellMirrorAccess io{f->fR};
++        XeAudio::start(io,s,f->fDellAudioEld);
++        if(s.failed){
++            f->fDellMirrorBlocked=true;f->fDellMirrorSession.t.status=XeMirror::CleanupFailed;
++            f->dellMirrorRecord(15);
++        }
++    }else if(req->newptr&&!strcmp(cmd,"stop")&&s.dirty){
++        DellMirrorAccess io{f->fR};
++        if(!XeAudio::restore(io,s)){f->fDellMirrorBlocked=true;f->fDellMirrorSession.t.status=XeMirror::CleanupFailed;f->dellMirrorRecord(15);}
++    }
++    snprintf(out,sizeof out,"HDMI-V7 audio state=%s status=%u eldBytes=%u pin=%08x cfg=%08x cts=%08x ctrl=%08x oldPin=%08x oldCfg=%08x oldCtrl=%08x",
++       s.failed?"blocked":s.active?"active":"idle",s.status,s.eldBytes,s.pin,s.cfg,s.cts,s.ctrl,s.oldPin,s.oldCfg,s.oldCtrl);
++    IOLockUnlock(f->fPowerLock);return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_audio, CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,XeGfxIntelFramebuffer::hdmiAudioCtl,"A","Dell 5510 HDMI V7 hardware ELD and audio presence");
++// Explicit four-second independent-surface proof. No new IOFramebuffer yet.
++int XeGfxIntelFramebuffer::hdmiSurfaceCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    char out[200]={},cmd[7]={};auto *f=gFb;
++    if(!f||!f->fPowerLock||!f->fR||!f->fDellHdmiBoard||f->fDellHdmiPin!=2)return ENXIO;
++    if(req->newptr){
++        if(req->newlen!=5&&req->newlen!=6)return EINVAL;
++        int err=SYSCTL_IN(req,cmd,req->newlen);if(err)return err;
++        if(strcmp(cmd,"probe"))return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    auto &t=f->fDellSurfaceTrace;
++    if(req->newptr){
++        if(!f->fDellMirrorSession.running||f->fDellMirrorBlocked||f->fDellMirrorTransitions||
++           f->fDellMirrorUnloading||f->fDellAudioSession.dirty||f->fDellSurfaceMapped||f->fDellSurfaceBuf){
++            IOLockUnlock(f->fPowerLock);return EBUSY;
++        }
++        t=XeSurface::Trace{};
++        if(!f->dellSurfaceAllocate())t.status=f->fDellSurfaceMapped?XeSurface::UnmapFailed:XeSurface::MapFailed;
++        else{
++            DellMirrorAccess io{f->fR};
++            t=XeSurface::probe(io,f->fDellSurfaceOff);
++            if(t.status==XeSurface::RestoreFailed){
++                // Keep GPU mapping and backing pages until B is really stopped.
++                f->dellMirrorStopLocked(16);
++            }else f->dellSurfaceRelease();
++        }
++    }
++    snprintf(out,sizeof out,"HDMI-V8 surface status=%u offset=%08x a=%08x b=%08x shown=%08x restored=%u ticks=%u mapped=%u",
++       t.status,t.offset,t.oldA,t.oldB,t.shown,t.restored,t.frames,f->fDellSurfaceMapped?1:0);
++    IOLockUnlock(f->fPowerLock);return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_surface, CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,
++   nullptr,0,XeGfxIntelFramebuffer::hdmiSurfaceCtl,"A","Dell 5510 HDMI V8 independent B scanout surface");
++// V9: publish a second, real IOFramebuffer on an explicit request only.
++int XeGfxIntelFramebuffer::hdmiNativeCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    auto *f=gFb;char out[560]={},cmd[9]={};
++    if(!f||!f->fPowerLock||!f->fR||!f->fDellHdmiBoard||f->fDellHdmiPin!=2)return ENXIO;
++    if(req->newptr){
++        if(req->newlen!=7&&req->newlen!=8)return EINVAL;
++        int e=SYSCTL_IN(req,cmd,req->newlen);if(e)return e;
++        if((memcmp(cmd,"publish",7)&&memcmp(cmd,"refresh",7)&&memcmp(cmd,"handoff",7))||cmd[7])return EINVAL;
++    }
++    IOLockLock(f->fPowerLock);
++    if(req->newptr&&!strcmp(cmd,"handoff")){
++        auto *fb=f->fDellNativeFb;
++        auto *nub=f->fDellNativeNub;
++        auto *idx=fb?OSDynamicCast(OSNumber,fb->getProperty("IOAccelIndex")):nullptr;
++        if(!fb||!nub||f->fDellNativeStatus||f->fDellNativeHandoffUsed||f->fDellNativeResumes||
++           f->fDellMirrorTransitions||f->fDellMirrorBlocked||f->fDellMirrorUnloading||
++           !f->fDellMirrorSession.running||!f->fDellSurfaceMapped||!f->fDellSurfaceBuf||
++           !f->fDellNativeOffset||f->rd(XeSurface::B_LIVE)!=f->fDellNativeOffset||
++           !(f->rd(XeSurface::HPD)&0x20000u)||!idx||idx->unsigned32BitValue()!=1||
++           !fb->getProperty("IOAccelTypes")||nub->getPowerState()!=1||fb->getPowerState()!=1||
++           !fb->armHandoff()){IOLockUnlock(f->fPowerLock);return EBUSY;}
++        f->fDellNativeHandoffUsed=true;
++    }else if(req->newptr&&!strcmp(cmd,"refresh")){
++        auto *fb=f->fDellNativeFb;
++        if(!fb||f->fDellNativeStatus||!f->fDellMirrorSession.running||f->fDellNativeAnnounced||
++           !f->fDellNativeNub||f->fDellNativeNub->getPowerState()!=1||fb->getPowerState()!=1){IOLockUnlock(f->fPowerLock);return EBUSY;}
++        auto *idx=OSDynamicCast(OSNumber,fb->getProperty("IOAccelIndex"));
++        if(!idx||idx->unsigned32BitValue()!=1||!fb->getProperty("IOAccelTypes")){
++            IOLockUnlock(f->fPowerLock);return ENXIO;
++        }
++        f->fDellNativeAnnounced=true;
++        IOLockUnlock(f->fPowerLock);
++        // Publish a property-changed notification only after the REAL accelerator link exists.
++        // No forced newUserClient/open and no synthetic display identity or audio metadata.
++        fb->registerService();
++        fb->messageClients(kIOMessageServicePropertyChange);
++        IOLockLock(f->fPowerLock);
++    }else if(req->newptr){
++        if(f->fDellNativeAttempted||!f->fDellMirrorSession.running||f->fDellMirrorBlocked||
++           f->fDellMirrorTransitions||f->fDellMirrorUnloading||f->fDellAudioSession.dirty||
++           f->fDellSurfaceMapped||f->fDellSurfaceBuf){IOLockUnlock(f->fPowerLock);return EBUSY;}
++        uint8_t edid[256]={};unsigned n=0;
++        if(!XeModes::decode(f->fDellHdmiResult,edid,n)||!XeModes::supports(edid,n)){
++            IOLockUnlock(f->fPowerLock);return EINVAL;
++        }
++        f->fDellNativeAttempted=true;f->fDellNativeStatus=2;
++        if(!f->dellSurfaceAllocate()){f->fDellNativeStatus=3;IOLockUnlock(f->fPowerLock);return ENOMEM;}
++        IOByteCount length=0;
++        const IOPhysicalAddress pa=f->fDellSurfaceBuf->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
++        // Do not publish a descriptor of arbitrary physical memory: all 2025 pages must be contiguous.
++        if(!pa||length<XeSurface::BYTES||pa&0xfff){
++            f->dellSurfaceRelease();f->fDellNativeStatus=4;IOLockUnlock(f->fPowerLock);return EINVAL;
++        }
++        auto *fb=new XeGfxIntelHDMIFramebuffer;
++        auto *nub=new XeGfxDellHDMINub;
++        auto *pci=OSDynamicCast(IOPCIDevice,f->getProvider());
++        if(!fb||!nub||!pci||!fb->init()||!nub->init()||!fb->configure(pa,f->fDellSurfaceBuf->getBytesNoCopy(),edid,n)){
++            if(fb)fb->release();if(nub)nub->release();
++            f->dellSurfaceRelease();f->fDellNativeStatus=5;IOLockUnlock(f->fPowerLock);return ENOMEM;
++        }
++        // Set ownership before switching. A failed latch must stop B before any unmap.
++        DellMirrorAccess io{f->fR};
++        if(XeMirror::health(io,f->fDellMirrorSession)!=XeMirror::OK||
++           !f->dellNativeSwitch((uint32_t)f->fDellSurfaceOff)||
++           XeMirror::health(io,f->fDellMirrorSession,(uint32_t)f->fDellSurfaceOff)!=XeMirror::OK){
++            fb->release();nub->release();f->fDellNativeStatus=6;f->dellMirrorStopLocked(17);
++            IOLockUnlock(f->fPowerLock);return EIO;
++        }
++        f->fDellNativeOffset=(uint32_t)f->fDellSurfaceOff;
++        f->fDellNativeFb=fb;f->fDellNativeNub=nub;fb->setOnline(true);
++        pci->retain();
++        IOLockUnlock(f->fPowerLock);
++        // Never enter IOGraphics registration with the parent hardware lock held.
++        nub->setName("XeGfxDellHDMI");
++        bool attached=nub->attach(pci);
++        if(attached)attached=nub->start(pci);
++        if(attached){
++            // Wait only outside the parent's hardware lock for the real PM domain to turn on.
++            for(unsigned i=0;i<200&&nub->getPowerState()!=1;++i)IOSleep(10);
++        }
++        bool started=attached&&nub->getPowerState()==1&&fb->attach(nub)&&fb->start(nub);
++        pci->release();
++        IOLockLock(f->fPowerLock);
++        f->fDellNativeStatus=started?0:7;
++        if(!started)f->dellMirrorStopLocked(18);
++        // Keep both objects and backing memory until boot ends; even a partly registered
++        // IOFramebuffer may have outstanding IOGraphics references. Never retry in this boot.
++    }
++    snprintf(out,sizeof out,"HDMI-V15 native status=%u attempted=%u active=%u offset=%08x live=%08x ws=%u vbl=%u pinned=%u nubpm=%u fbpm=%u nubstate=%u fbstate=%u clients=%u type=%u result=%08x enables=%u ddc=%u refreshed=%u connreg=%u conncalls=%u resumes=%u reason=%u vreg=%u ven=%u vdis=%u vprime=%u von=%u ticks=%u handoff=%u",
++       f->fDellNativeStatus,f->fDellNativeAttempted?1:0,f->fDellMirrorSession.running?1:0,
++       f->fDellNativeOffset,f->rd(XeSurface::B_LIVE),f->fDellNativeFb?f->fDellNativeFb->opened():0,
++       f->fDellNativeFb?f->fDellNativeFb->vbls():0,f->fDellNativeFb?1:0,
++       f->fDellNativeNub?f->fDellNativeNub->ordinal():0,f->fDellNativeFb?f->fDellNativeFb->powerOrdinal():0,
++       f->fDellNativeStatus==0&&f->fDellNativeNub?f->fDellNativeNub->getPowerState():0,
++       f->fDellNativeStatus==0&&f->fDellNativeFb?f->fDellNativeFb->getPowerState():0,
++       f->fDellNativeFb?f->fDellNativeFb->clients():0,f->fDellNativeFb?f->fDellNativeFb->clientType():0,
++       f->fDellNativeFb?f->fDellNativeFb->clientResult():0,f->fDellNativeFb?f->fDellNativeFb->enables():0,
++       f->fDellNativeFb?f->fDellNativeFb->ddcReads():0,f->fDellNativeAnnounced?1:0,
++       f->fDellNativeFb?f->fDellNativeFb->connRegs():0,f->fDellNativeFb?f->fDellNativeFb->connCalls():0,
++       f->fDellNativeResumes,f->fDellMirrorLastReason,
++       f->fDellNativeFb?f->fDellNativeFb->vblRegs():0,f->fDellNativeFb?f->fDellNativeFb->vblEn():0,
++       f->fDellNativeFb?f->fDellNativeFb->vblDis():0,f->fDellNativeFb?f->fDellNativeFb->vblPrime():0,
++       f->fDellNativeFb?f->fDellNativeFb->vblOn():0,f->fDellNativeFb?f->fDellNativeFb->timerTicks():0,
++       f->fDellNativeFb?f->fDellNativeFb->handoffState():0);
++    IOLockUnlock(f->fPowerLock);return SYSCTL_OUT(req,out,strlen(out)+1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xefb_hdmi_native, CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,XeGfxIntelFramebuffer::hdmiNativeCtl,"A","Dell 5510 HDMI V15 bounded logical WindowServer handoff");
+ int XeGfxIntelFramebuffer::sleepInfoCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     const size_t n = 4096; char *b = (char *)IOMalloc(n); if (!b) return ENOMEM;
+@@ -2326,9 +2938,17 @@ void XeGfxIntelFramebuffer::powerStart()
+     fBlankCall = thread_call_allocate(&XeGfxIntelFramebuffer::blankEnd, this);
+     fPanelCall = thread_call_allocate(&XeGfxIntelFramebuffer::panelTest, this);
+     fDownCall = thread_call_allocate(&XeGfxIntelFramebuffer::downWait, this);
++    if(fDellHdmiBoard)fDellMirrorCall=thread_call_allocate(&XeGfxIntelFramebuffer::dellMirrorWatch,this);
+     gFb = this; fFwClkreq = rd(XIFB_CLKREQ); fFwDcpr2 = rd(XIFB_DCPR2); fFwWells = rd(XIFB_PWR_DRIVER);
+     sysctl_register_oid(&sysctl__debug_xefb_power); sysctl_register_oid(&sysctl__debug_xefb_power_info); sysctl_register_oid(&sysctl__debug_xefb_reg);
+     sysctl_register_oid(&sysctl__debug_xefb_sleep_info); sysctl_register_oid(&sysctl__debug_xefb_panel_test);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_edid);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_clock);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_signal);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_mirror);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_audio);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_surface);
++    sysctl_register_oid(&sysctl__debug_xefb_hdmi_native);
+     PE_parse_boot_argn("xeintelfbscalerfix", &gScalerFix, sizeof gScalerFix);
+     sysctl_register_oid(&sysctl__debug_xefb_scaler_fix);
+     sysctl_register_oid(&sysctl__debug_xefb_down_wait_ms);
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_audio.h b/kexts/XeGfxIntelFB/xefb_hdmi_audio.h
+new file mode 100644
+index 0000000..1a0cb48
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_audio.h
+@@ -0,0 +1,94 @@
++// TGL transcoder B only. Intel PRM TGL vol 2c AUD_DIP_ELD_CTRL_ST,
++// AUD_EDID_DATA, AUD_PIN_ELD_CP_VLD. Linux i915 intel_audio.c (HDMI clock).
++#pragma once
++#include "xefb_hdmi_eld.h"
++namespace XeAudio {
++constexpr uint32_t PIN=0x650c0,CFG=0x65100,CTS=0x65128,CTRL=0x651b4,DATA=0x65150;
++constexpr uint32_t VALID=1u<<4,OUTPUT=1u<<6,OWN=VALID|OUTPUT;
++constexpr uint32_t ADDR=0x3e0,INDEX=0x1c0000,RW=ADDR|INDEX|0x1f;
++constexpr uint32_t SIZE=0x7c00,EXPECTED_SIZE=21u<<10;
++constexpr uint32_t CFG_MASK=0x300f0000,CFG_148500=9u<<16,CTS_MASK=0x00300000;
++enum Result {OK,Refused,BufferUnavailable,VerifyFailed,RestoreFailed};
++struct Session {
++    unsigned status=Refused;
++    bool active=false,dirty=false,failed=false,ram=false,config=false,presence=false;
++    uint32_t oldPin=0,oldCfg=0,oldCts=0,oldCtrl=0,oldData[XeEld::Words]={};
++    uint32_t pin=0,cfg=0,cts=0,ctrl=0,eldBytes=0;
++};
++template<class IO> bool ctrlAt(IO &io,uint32_t old,unsigned address){
++    io.write(CTRL,(old&RW&~(ADDR|INDEX))|(address<<5));
++    const uint32_t v=io.read(CTRL);
++    return v!=~0u&&(v&SIZE)==EXPECTED_SIZE&&(v&ADDR)==(address<<5)&&!(v&INDEX);
++}
++template<class IO> bool pinBits(IO &io,uint32_t bits){
++    auto v=io.read(PIN);if(v==~0u)return false;
++    io.write(PIN,(v&~OWN)|bits);
++    v=io.read(PIN);return v!=~0u&&(v&OWN)==bits;
++}
++template<class IO> bool restore(IO &io,Session &s){
++    if(!s.dirty)return !s.failed;
++    if(s.failed)return false;
++    s.active=false;s.failed=true;
++    // Stop metadata visibility before removing stream/presence and before disabling pipe B.
++    if(s.presence){
++        if(!pinBits(io,io.read(PIN)&OUTPUT)) {s.status=RestoreFailed;return false;}
++        io.pause();io.pause();
++        if(!pinBits(io,s.oldPin&OWN)){s.status=RestoreFailed;return false;}
++    }
++    if(s.ram){
++        if(!ctrlAt(io,s.oldCtrl,0)){s.status=RestoreFailed;return false;}
++        for(unsigned i=0;i<XeEld::Words;++i)io.write(DATA,s.oldData[i]);
++        if(!ctrlAt(io,s.oldCtrl,0)){s.status=RestoreFailed;return false;}
++        for(unsigned i=0;i<XeEld::Words;++i)if(io.read(DATA)!=s.oldData[i]){s.status=RestoreFailed;return false;}
++        io.write(CTRL,s.oldCtrl&RW);
++        if((io.read(CTRL)&RW)!=(s.oldCtrl&RW)){s.status=RestoreFailed;return false;}
++    }
++    if(s.config){
++        io.write(CFG,s.oldCfg);io.write(CTS,s.oldCts);
++        if(io.read(CFG)!=s.oldCfg||io.read(CTS)!=s.oldCts){s.status=RestoreFailed;return false;}
++    }
++    s.pin=io.read(PIN);s.cfg=io.read(CFG);s.cts=io.read(CTS);s.ctrl=io.read(CTRL);
++    if((s.pin&OWN)!=(s.oldPin&OWN)){s.status=RestoreFailed;return false;}
++    s.dirty=false;s.failed=false;return true;
++}
++template<class IO> unsigned start(IO &io,Session &s,const XeEld::Data &e){
++    if(s.active)return OK;
++    if(s.failed||s.dirty)return RestoreFailed;
++    s=Session{};
++    if(e.len<24||e.len>XeEld::Bytes||e.len%4||e.bytes[0]!=16||e.bytes[2]*4u+4!=e.len||
++       io.read(0x61400)!=0x90030000u||(io.read(0x71008)&0xc0000000u)!=0xc0000000u||
++       !(io.read(0x64100)&0x80000000u)||!(io.read(0xc4000)&0x20000u)||
++       (io.read(0x45404)&0x3fu)!=0x3fu||io.read(0x65900)!=0x8010u||
++       !(io.read(0x48414)&0x80000000u))return s.status;
++    s.oldPin=io.read(PIN);s.oldCfg=io.read(CFG);s.oldCts=io.read(CTS);s.oldCtrl=io.read(CTRL);
++    if(s.oldPin!=0||s.oldCfg==~0u||s.oldCts==~0u||s.oldCtrl==~0u||
++       (s.oldCtrl&SIZE)!=EXPECTED_SIZE||(s.oldCtrl&0x01e00010u)||(s.oldCfg&8u))return s.status=BufferUnavailable;
++    // Read current ELD before modifying the buffer; restore the access cursor.
++    if(!ctrlAt(io,s.oldCtrl,0)){io.write(CTRL,s.oldCtrl&RW);return s.status=BufferUnavailable;}
++    for(unsigned i=0;i<XeEld::Words;++i)s.oldData[i]=io.read(DATA);
++    bool index=(io.read(CTRL)&ADDR)==(XeEld::Words<<5);
++    io.write(CTRL,s.oldCtrl&RW);
++    if(!index||(io.read(CTRL)&RW)!=(s.oldCtrl&RW))return s.status=BufferUnavailable;
++    s.dirty=true;s.eldBytes=e.len;
++    do{
++        s.config=true;
++        io.write(CFG,(s.oldCfg&~CFG_MASK)|CFG_148500);
++        io.write(CTS,s.oldCts&~CTS_MASK);
++        if(io.read(CFG)!=((s.oldCfg&~CFG_MASK)|CFG_148500)||io.read(CTS)!=(s.oldCts&~CTS_MASK)){s.status=VerifyFailed;break;}
++        s.ram=true;
++        if(!ctrlAt(io,s.oldCtrl,0)){s.status=VerifyFailed;break;}
++        for(unsigned i=0;i<XeEld::Words;++i)io.write(DATA,XeEld::word(e,i));
++        if(!ctrlAt(io,s.oldCtrl,0)){s.status=VerifyFailed;break;}
++        bool ok=true;for(unsigned i=0;i<XeEld::Words;++i)if(io.read(DATA)!=XeEld::word(e,i))ok=false;
++        io.write(CTRL,s.oldCtrl&RW);
++        if(!ok||(io.read(CTRL)&RW)!=(s.oldCtrl&RW)||io.read(PIN)!=s.oldPin){s.status=VerifyFailed;break;}
++        s.presence=true;
++        if(!pinBits(io,OUTPUT)){s.status=VerifyFailed;break;}
++        io.pause(); // at least one vblank as specified by i915
++        if(!pinBits(io,OWN)){s.status=VerifyFailed;break;}
++        s.pin=io.read(PIN);s.cfg=io.read(CFG);s.cts=io.read(CTS);s.ctrl=io.read(CTRL);
++        s.active=true;return s.status=OK;
++    }while(false);
++    restore(io,s);return s.status;
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_clock.h b/kexts/XeGfxIntelFB/xefb_hdmi_clock.h
+new file mode 100644
+index 0000000..0c1b5e2
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_clock.h
+@@ -0,0 +1,76 @@
++// Dell 5510 isolated HDMI clock-only probe. No DDI clock selection or modeset.
++// Register fields and sequencing: Linux v6.12 intel_dpll_mgr.c, i915_reg.h.
++#pragma once
++#include <stdint.h>
++namespace XeClock {
++constexpr uint32_t EN=0x46014, C0=0x16428c, C1=0x164290;
++constexpr uint32_t PWR=1u<<27, PSTATE=1u<<26, PLL=1u<<31, LOCK=1u<<30;
++enum Result { OK, Refused, PowerTimeout, LockTimeout, CleanupFailed };
++struct Trace { uint32_t status=Refused, saved0=0,saved1=0,cfg0=0,cfg1=0,powered=0,locked=0,final=0; };
++static inline bool config(unsigned khz,uint32_t &c0,uint32_t &c1) {
++    // The only admitted mode in this diagnostic is the Samsung base DTD:
++    // 85.5 MHz 8 bpc -> DCO 8.9775 GHz, divider 21 (P=7,Q=1,K=3).
++    // TGL 38.4 MHz crystal divides to 19.2 MHz; WA 22010492432 halves fraction.
++    if(khz!=85500)return false;
++    uint64_t fixed=(uint64_t(khz)*5*21<<15)/19200;
++    c0=uint32_t(fixed>>15)|uint32_t(((fixed&0x7fff)+1)/2)<<10;
++    c1=(1u<<10)|(4u<<6)|(8u<<2);
++    return c0==0x009401d3 && c1==0x520;
++}
++template<class IO> bool poll(IO&io,uint32_t mask,uint32_t wanted) {
++    for(unsigned i=0;i<=10;++i) {
++        uint32_t v=io.read(EN);
++        if(v==~0u)return false;
++        if((v&mask)==wanted)return true;
++        if(i<10)io.delay();
++    }
++    return false;
++}
++// Assumes serialized with the framebuffer power lock. All writes are to DPLL1;
++// never route its clock to any PHY. Never release an already-owned PLL.
++template<class IO> Trace run(IO &io,unsigned khz) {
++    Trace t;
++    if(!config(khz,t.cfg0,t.cfg1))return t;
++    const uint32_t a=io.read(0x46010), mux=io.read(0x164280),
++        pipeA=io.read(0x70008),pipeB=io.read(0x71008),
++        ddiA=io.read(0x64000),ddiB=io.read(0x64100),
++        ref=io.read(0x51004),wells=io.read(0x45404),hpd=io.read(0xc4000);
++    if(a==~0u||mux==~0u||pipeA==~0u||pipeB==~0u||ddiA==~0u||ddiB==~0u||
++       ref==~0u||wells==~0u||hpd==~0u||
++       (a&(PWR|PSTATE|PLL|LOCK))!=(PWR|PSTATE|PLL|LOCK)||
++       (mux&0xc03)!=0x800 || !(pipeA&(1u<<31)) || (pipeB&0xc0000000u) ||
++       !(ddiA&(1u<<31)) || (ddiB&(1u<<31)) ||
++       (ref&0xe0000000u)!=0x40000000u || (wells&3)!=3 || !(hpd&(1u<<17)) ||
++       io.read(EN)!=0)return t;
++    t.saved0=io.read(C0);t.saved1=io.read(C1);
++    if(t.saved0==~0u||t.saved1==~0u)return t;
++    io.write(EN,PWR);
++    bool power=poll(io,PSTATE,PSTATE);
++    t.powered=io.read(EN);
++    bool configWritten=false,enabled=false;
++    t.status=PowerTimeout;
++    if(power) {
++        io.write(C0,t.cfg0);io.write(C1,t.cfg1);configWritten=true;
++        if(io.read(C0)==t.cfg0&&io.read(C1)==t.cfg1) {
++            io.write(EN,PWR|PLL);enabled=true;
++            t.status=poll(io,LOCK,LOCK)?OK:LockTimeout;
++            t.locked=io.read(EN);
++        } else t.status=LockTimeout;
++    }
++    if(enabled) {
++        io.write(EN,PWR);
++        if(!poll(io,LOCK,0)){t.status=CleanupFailed;t.final=io.read(EN);return t;}
++    }
++    if(configWritten) {
++        io.write(C0,t.saved0);io.write(C1,t.saved1);
++        if(io.read(C0)!=t.saved0||io.read(C1)!=t.saved1)t.status=CleanupFailed;
++    }
++    io.write(EN,0);
++    if(!poll(io,PSTATE,0))t.status=CleanupFailed;
++    t.final=io.read(EN);
++    if(t.final!=0 || io.read(0x46010)!=a || io.read(0x164280)!=mux ||
++       io.read(0x70008)!=pipeA || io.read(0x71008)!=pipeB ||
++       io.read(0x64000)!=ddiA || io.read(0x64100)!=ddiB)t.status=CleanupFailed;
++    return t;
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_edid.h b/kexts/XeGfxIntelFB/xefb_hdmi_edid.h
+new file mode 100644
+index 0000000..6f9941e
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_edid.h
+@@ -0,0 +1,149 @@
++// Dell 5510 HDMI DDC probe, no modesetting. VBT fields from the previously
++// validated WhateverXe kern_vbt.hpp; GMBUS protocol from Intel's i915 MIT
++// intel_gmbus_regs.h and intel_gmbus.c. No display engine register writes.
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++
++namespace XeHDMI {
++static inline uint32_t le(const uint8_t *p, unsigned n) {
++    uint32_t x=0; for(unsigned i=0;i<n;++i) x|=uint32_t(p[i])<<(8*i); return x;
++}
++static inline bool eq(const uint8_t *p,const char *s,unsigned n) {
++    for(unsigned i=0;i<n;++i) if(p[i]!=(uint8_t)s[i]) return false;
++    return true;
++}
++// Unique native DDI B HDMI record, no USB-C/LSPCON/shared DDC.
++// Fail closed rather than guessing a port for malformed firmware.
++static inline unsigned vbtPin(const uint8_t *v,size_t n) {
++    if(!v || n<48 || !eq(v,"$VBT",4)) return 0;
++    const size_t h=le(v+22,2),sz=le(v+24,2),off=le(v+28,4);
++    if(h<48 || sz<h || sz>n || off<h || off>sz || sz-off<22) return 0;
++    const uint8_t *b=v+off;
++    if(!eq(b,"BIOS_DATA_BLOCK ",16)) return 0;
++    unsigned ver=le(b+16,2); size_t bh=le(b+18,2),bs=le(b+20,2);
++    if(ver<216 || ver>256 || bh<22 || bs<bh || bs>sz-off) return 0;
++    for(size_t i=bh;i+3<=bs;) {
++        size_t m=le(b+i+1,2); if(m>bs-i-3) return 0;
++        if(b[i]==2) {
++            const uint8_t *p=b+i+3;
++            if(m<5 || p[4]<38 || p[4]>64 || (m-5)%p[4]) return 0;
++            unsigned pin=0; const uint8_t *chosen=nullptr;
++            for(size_t j=5;j<m;j+=p[4]) {
++                const auto *c=p+j; unsigned t=le(c+2,2);
++                if(!(t&2) || (c[16]!=1 && c[16]!=7)) continue; // HDMI-B or DP-B code
++                // Require fixed TMDS only, as in the proven WEX parser.
++                if((t&0x12)!=0x12 || (t&(4|0x1000|0x400|0x20|1)) ||
++                   (c[23]&0x17) || (c[33]&3) || c[19]<1 || c[19]>3) return 0;
++                if(chosen) {
++                    for(unsigned k=0;k<p[4];++k) if(chosen[k]!=c[k]) return 0;
++                } else { chosen=c; pin=c[19]; }
++            }
++            if(!pin) return 0;
++            // Reject another digital child claiming the same DDC wire.
++            for(size_t j=5;j<m;j+=p[4]) {
++                const auto *c=p+j; unsigned t=le(c+2,2);
++                if((t&2) && c[19]==pin && c[16]!=1 && c[16]!=7) return 0;
++            }
++            return pin;
++        }
++        // MIPI v3+ BDB block size is not the 16-bit size. Refuse unexpected
++        // block before general definitions rather than walking past it.
++        if(b[i]==53) return 0;
++        i+=3+m;
++    }
++    return 0;
++}
++enum Result : unsigned { OK, NoHPD, Busy, BadPin, Nak, Timeout, InvalidEDID, Removed };
++constexpr uint32_t HPD=0xc4000, HPDB=1u<<17;
++constexpr uint32_t G0=0xc5100,G1=0xc5104,G2=0xc5108,G3=0xc510c,
++                   G4=0xc5110,G5=0xc5120;
++constexpr uint32_t VALID=1u<<30, CLEAR=1u<<31, INDEX=2u<<25,
++                   WAIT=1u<<25, STOP=4u<<25;
++constexpr uint32_t ACTIVE=1u<<9, NAK=1u<<10, READY=1u<<11,
++                   STALL=1u<<13, WAITPHASE=1u<<14, INUSE=1u<<15;
++static inline bool checkedBlock(const uint8_t *p,bool base) {
++    if(base) {
++        constexpr uint8_t hdr[]={0,255,255,255,255,255,255,0};
++        for(unsigned i=0;i<8;++i) if(p[i]!=hdr[i]) return false;
++    }
++    uint8_t sum=0; for(unsigned i=0;i<128;++i) sum+=p[i]; return sum==0;
++}
++template<class IO> Result wait(IO &io,uint32_t bit,unsigned &budget) {
++    for(;;) {
++        uint32_t st=io.read(G2);
++        if(st==~0u || (st&STALL)) return Timeout;
++        if(st&NAK) return Nak;
++        if(st&bit) return OK;
++        if(budget==0) return Timeout;
++        --budget; io.delay();
++    }
++}
++template<class IO> bool idle(IO &io) {
++    for(unsigned k=0;k<=20;++k) {
++        uint32_t s=io.read(G2);
++        if(s!=~0u && !(s&ACTIVE)) return true;
++        if(k<20) io.delay();
++    }
++    return false;
++}
++// Caller serializes with framebuffer power transitions and admits exact board.
++// Only take an already-idle, disabled GMBUS controller. Never use global
++// interrupt registers, power wells, PLLs, pipe timings, planes, or AUX.
++template<class IO> Result block(IO &io,unsigned pin,unsigned offset,uint8_t *p) {
++    if(pin<1 || pin>3 || (offset!=0 && offset!=128)) return BadPin;
++    uint32_t h=io.read(HPD);
++    if(h==~0u || !(h&HPDB)) return NoHPD;
++    // GMBUS2 read can acquire the software semaphore. Check other state first.
++    if(io.read(G0)!=0 || io.read(G4)!=0 || io.read(G5)!=0 ||
++       (io.read(G1)&(CLEAR|VALID))) return Busy;
++    uint32_t st=io.read(G2);
++    if(st==~0u || (st&INUSE)) return Busy; // never clear another client's lock
++    if(st&(ACTIVE|NAK|STALL|WAITPHASE)) {
++        io.write(G2,INUSE); return Busy; // relinquish only our acquisition
++    }
++    io.write(G0,pin);  // 100 kHz; only the firmware-selected DDC pin
++    io.write(G1,VALID|INDEX|WAIT|(128u<<16)|(offset<<8)|(0x50u<<1)|1u);
++    unsigned budget=100;
++    Result r=OK;
++    for(unsigned i=0;i<128;i+=4) {
++        r=wait(io,READY,budget);
++        if(r!=OK) break;
++        uint32_t v=io.read(G3);
++        for(unsigned j=0;j<4;++j) p[i+j]=(uint8_t)(v>>(8*j));
++    }
++    if(r==OK) r=wait(io,WAITPHASE,budget);
++    if(r==OK) {
++        io.write(G1,VALID|STOP);
++        if(!idle(io)) r=Timeout;
++    } else if(r==Nak) {
++        // Clear NAK only after the controller becomes idle (i915 sequence).
++        if(idle(io)) { io.write(G1,CLEAR); io.write(G1,0); }
++        else r=Timeout;
++    } else {
++        // A transaction that timed out must not be retried blindly.
++        // STOP only if our transfer is active and the bus is not NAKed.
++        uint32_t s=io.read(G2);
++        if(s!=~0u && (s&ACTIVE) && !(s&NAK)) { io.write(G1,VALID|STOP); (void)idle(io); }
++    }
++    io.write(G0,0);
++    const uint32_t finalState=io.read(G2);
++    if(finalState==~0u || (finalState&ACTIVE)) return Timeout;
++    io.write(G2,INUSE); // write-one-to-release, no read-modify-write
++    if(r!=OK) return r;
++    h=io.read(HPD);
++    return h!=~0u && (h&HPDB) ? OK : Removed;
++}
++template<class IO> Result edid(IO &io,unsigned pin,uint8_t *p,unsigned &n) {
++    n=0; Result r=block(io,pin,0,p);
++    if(r!=OK) return r;
++    if(!checkedBlock(p,true)) return InvalidEDID;
++    if(p[126]) {
++        r=block(io,pin,128,p+128);
++        if(r!=OK) return r;
++        if(!checkedBlock(p+128,false)) return InvalidEDID;
++    }
++    n=p[126]?256:128;
++    return OK;
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_eld.h b/kexts/XeGfxIntelFB/xefb_hdmi_eld.h
+new file mode 100644
+index 0000000..348890e
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_eld.h
+@@ -0,0 +1,35 @@
++// ELD v2 baseline from the actual CTA EDID, limited to conservative 2ch/48kHz/16-bit.
++// Intel TGL PRM vol 2c AUD_EDID_DATA; Linux v6.12 drm_edid_to_eld/drm_eld.h.
++#pragma once
++#include "xefb_hdmi_modes.h"
++namespace XeEld {
++constexpr unsigned Words=12,Bytes=Words*4;
++struct Data {uint8_t bytes[Bytes]={};unsigned len=0;};
++inline bool make(const uint8_t *p,unsigned n,Data &e) {
++    e=Data{};
++    if(!XeModes::pcm48(p,n)||p[128]!=2)return false;
++    unsigned mnl=0;
++    for(unsigned i=54;i<=108;i+=18){
++        if(p[i]||p[i+1]||p[i+2]||p[i+3]!=0xfc||p[i+4])continue;
++        for(unsigned j=5;j<=17;++j){uint8_t c=p[i+j];if(c==10||c==0)break;
++            if(c<32||c>126)return false;
++            e.bytes[20+mnl++]=c;}
++        while(mnl&&e.bytes[20+mnl-1]==' ')e.bytes[20+--mnl]=0;
++        break;
++    }
++    // The HDMI sink explicitly advertises basic audio or a qualifying SAD.
++    // Intentionally offer only the validated LPCM profile for the first test.
++    e.bytes[0]=2u<<3;e.bytes[2]=uint8_t((16+mnl+3+3)/4);
++    e.bytes[4]=uint8_t((p[129]<=3?p[129]:3)<<5)|uint8_t(mnl);
++    e.bytes[5]=1u<<4;e.bytes[7]=1; // stereo front L/R only
++    e.bytes[8]=1; // stable physical DDI B
++    e.bytes[16]=p[8];e.bytes[17]=p[9];e.bytes[18]=p[10];e.bytes[19]=p[11];
++    e.bytes[20+mnl]=9;e.bytes[21+mnl]=4;e.bytes[22+mnl]=1;
++    e.len=4+4*e.bytes[2];
++    return e.len<=Bytes;
++}
++inline uint32_t word(const Data &e,unsigned i){
++    return uint32_t(e.bytes[4*i])|(uint32_t(e.bytes[4*i+1])<<8)|
++           (uint32_t(e.bytes[4*i+2])<<16)|(uint32_t(e.bytes[4*i+3])<<24);
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_handoff.h b/kexts/XeGfxIntelFB/xefb_hdmi_handoff.h
+new file mode 100644
+index 0000000..233365a
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_handoff.h
+@@ -0,0 +1,36 @@
++#pragma once
++#include <stdint.h>
++// Logical connection survives one explicitly armed, bounded WindowServer handoff.
++// Hardware ownership and cleanup are entirely unchanged in the parent.
++namespace XeHandoff {
++enum Phase : uint32_t { Off=0, Online=1, Armed=2, Held=3 };
++struct State {
++    uint32_t phase=Off;
++    uint64_t deadline=0;
++    uint32_t get() const { return __atomic_load_n(&phase,__ATOMIC_ACQUIRE); }
++    void set(bool online) { __atomic_store_n(&phase,online?Online:Off,__ATOMIC_RELEASE); }
++    bool arm(uint64_t now,uint64_t until) {
++        if(until<=now||get()!=Online)return false;
++        __atomic_store_n(&deadline,until,__ATOMIC_RELEASE);
++        uint32_t expected=Online;
++        return __atomic_compare_exchange_n(&phase,&expected,Armed,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++    void expire(uint64_t now) {
++        uint32_t p=get();
++        if((p!=Armed&&p!=Held)||now<__atomic_load_n(&deadline,__ATOMIC_ACQUIRE))return;
++        const uint32_t next=p==Armed?Online:Off;
++        __atomic_compare_exchange_n(&phase,&p,next,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++    bool pause(uint64_t now) {
++        expire(now);
++        uint32_t p=get();
++        if(p==Held)return now<__atomic_load_n(&deadline,__ATOMIC_ACQUIRE);
++        if(p!=Armed)return false;
++        return __atomic_compare_exchange_n(&phase,&p,Held,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++    bool online(uint64_t now) const {
++        const uint32_t p=get();
++        return p!=Off&&(p!=Held||now<__atomic_load_n(&deadline,__ATOMIC_ACQUIRE));
++    }
++};
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_mirror.h b/kexts/XeGfxIntelFB/xefb_hdmi_mirror.h
+new file mode 100644
+index 0000000..4070a84
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_mirror.h
+@@ -0,0 +1,259 @@
++// Dell 5510: bounded 1080p60 mirror of a fixed GOP surface.
++// Linux v6.12 intel_ddi.c, intel_combo_phy_regs.h, intel_dpll_mgr.c,
++// intel_display.c, intel_display_power_well.c, intel_color_regs.h.
++// Uses B plane only. Caller holds A GOP and has moved its DDB to slice2.
++#pragma once
++#include "xefb_hdmi_clock.h"
++#include "xefb_hdmi_packet.h"
++namespace XeMirror {
++constexpr uint32_t MUX=0x164280, W=0x45454, TCLK=0x46144, FUNC=0x61400,
++    PIPE=0x71008, BUF=0x64100, CL5=0x6c014, CL10=0x6c028,
++    TX5G=0x6c694, COMP=0x6c100, BOTTOM=0x71034, HPD=0xc4000;
++constexpr uint32_t EN=1u<<31, STATE=1u<<30, IDLE=1u<<7;
++constexpr uint32_t regs[]={0x61000,0x61004,0x61008,0x6100c,0x61010,0x61014,
++    0x61028,0x6102c,0x6101c,0x71030,BOTTOM};
++constexpr uint32_t pair(unsigned first,unsigned last){return ((last-1)<<16)|(first-1);}
++constexpr uint32_t vals[]={pair(1920,2200),pair(1920,2200),pair(2008,2052),
++    pair(1080,1125),pair(1080,1125),pair(1084,1089),0,0,((1920-1)<<16)|(1080-1),0x100,0};
++constexpr uint32_t pcs(unsigned i){return 0x6c804+0x100*i;}
++constexpr uint32_t tx(unsigned dw,unsigned i){return 0x6c880+4*dw+0x100*i;}
++enum Result { OK, Refused, PowerFailed, PLLFailed, DdiPowerFailed, PhyFailed, PipeFailed, BufferFailed, Removed, CleanupFailed, PlaneFailed, PacketFailed };
++struct Trace { uint32_t status=Refused,phase=0,pll=0,well=0,pipe=0,port=0,line1=0,line2=0,post=0,surf=0,live=0,link=0,dip=0,hdmi=0,pcm=0; };
++template<class IO> bool poll(IO &io,uint32_t r,uint32_t mask,uint32_t wanted) {
++    for(unsigned i=0;i<=20;++i){uint32_t v=io.read(r);if(v==~0u)return false;if((v&mask)==wanted)return true;if(i<20)io.delay();}
++    return false;
++}
++template<class IO> bool valid(IO &io,uint32_t r,uint32_t mask,uint32_t expected) {
++    uint32_t v=io.read(r);return v!=~0u && (v&mask)==expected;
++}
++constexpr uint32_t PCTL=0x71180, PSURF=0x7119c, PLIVE=0x711ac, DDB=0x7127c;
++constexpr uint32_t planeRegs[]={0x71188,0x7118c,0x71190,0x711a4,0x711cc,DDB,0x45274,
++    0x71240,0x71244,0x71248,0x7124c,0x71250,0x71254,0x71258,0x7125c,0x71268,0x4ac80,0x49128};
++static inline bool ddbPlan(uint32_t p,uint32_t c,uint32_t &newP,uint32_t &newC) {
++    unsigned ps=p&0xfff,pe=(p>>16)&0xfff,cs=c&0xfff,ce=(c>>16)&0xfff;
++    // Existing panel's plane/cursor both contained in slice1. Slice2 must be
++    // disjoint, and TGL's A+B mapping assigns A to S2 and B to S1.
++    if((p&0xf000f000u)||(c&0xf000f000u)||ps!=0||pe<255||pe+1!=cs||ce<cs||ce>=1024)return false;
++    newP=p+0x04000400u;newC=c+0x04000400u;return true;
++}
++static inline bool config(uint32_t &c0,uint32_t &c1) {
++    // CTA VIC16 1080p60 RGB8: DCO=8.91GHz; P=2,Q=3,K=2 (divider 12).
++    uint64_t fixed=(uint64_t(148500)*5*12<<15)/19200;
++    c0=uint32_t(fixed>>15)|uint32_t(((fixed&0x7fff)+1)/2)<<10;
++    c1=(3u<<10)|(1u<<9)|(2u<<6)|(1u<<2);
++    return c0==0x001001d0 && c1==0x00000e84;
++}
++struct Session {
++    Trace t{};
++    uint32_t stride=0,pllA=0,mux=0,pw=0,clk=0,pipe=0,port=0,func=0,aPipe=0,aPort=0,old0=0,old1=0;
++    uint32_t cl5=0,cl10=0,dw5=0,p[4]={},d2[4]={},d4[4]={},d7[4]={},saved[sizeof(regs)/sizeof(regs[0])]={};
++    uint32_t oldCtl=0,oldSurf=0,oldPlane[sizeof(planeRegs)/sizeof(planeRegs[0])]={};
++    uint32_t oldDip=0,oldGcp=0,oldAvi[8]={};bool packets=false,native=false;
++    bool planeSetup=false,planeActive=false,power=false,pllCfg=false,pll=false,routed=false,ddip=false,
++         transclk=false,phy=false,timings=false,fun=false,active=false,buffer=false,running=false,dirty=false,failed=false;
++};
++template<class IO> Trace finish(IO &io, Session &s);
++template<class IO> Trace begin(IO &io,Session &s,uint32_t surf,uint32_t stride,uint32_t wm,bool native=false,bool pcm=false) {
++    if(s.dirty||s.running||s.failed) {Trace t;return t;}
++    s=Session{};s.stride=stride;s.native=native;s.t.hdmi=native;s.t.pcm=pcm;
++    auto &t=s.t;t.surf=surf;
++    auto &pllA=s.pllA,&mux=s.mux,&pw=s.pw,&clk=s.clk,&pipe=s.pipe,&port=s.port,&func=s.func,&aPipe=s.aPipe,&aPort=s.aPort,&old0=s.old0,&old1=s.old1;
++    auto &cl5=s.cl5,&cl10=s.cl10,&dw5=s.dw5;
++    auto &p=s.p,&d2=s.d2,&d4=s.d4,&d7=s.d7;
++    auto &saved=s.saved;
++    auto &oldCtl=s.oldCtl,&oldSurf=s.oldSurf;
++    auto &oldPlane=s.oldPlane;
++    auto &planeSetup=s.planeSetup,&planeActive=s.planeActive,&power=s.power,&pllCfg=s.pllCfg,&pll=s.pll,&routed=s.routed,&ddip=s.ddip,&transclk=s.transclk,&phy=s.phy,&timings=s.timings,&fun=s.fun,&active=s.active,&buffer=s.buffer;
++    const uint32_t pa=io.read(0x7027c),ca=io.read(0x7017c);
++    if(pa==~0u||ca==~0u||(pa&0xfff)!=1024||((pa>>16)&0xfff)+1!=(ca&0xfff)||
++       ((ca>>16)&0xfff)>=2048 || ((ca>>16)&0xfff)<(ca&0xfff) ||
++       io.read(0x701ac)!=surf || (surf&0xfff)|| stride!=0x78 ||
++       !valid(io,0x70180,0xffffffffu,0x84000008u)||io.read(0x70190)!=0x0437077fu||
++       io.read(0x701a4)!=0||io.read(0x70188)!=stride ||
++       !valid(io,0x45008,STATE,STATE)||!valid(io,0x44fe8,STATE,STATE)||
++       !(wm&EN)||(wm&0xfff)>992) return t;
++    pllA=io.read(0x46010);mux=io.read(MUX);pw=io.read(W);clk=io.read(TCLK);
++    pipe=io.read(PIPE);port=io.read(BUF);func=io.read(FUNC);aPipe=io.read(0x70008);aPort=io.read(0x64000);
++    old0=io.read(XeClock::C0);old1=io.read(XeClock::C1);
++    if(pllA!=0xcc000000||mux==~0u||(mux&0xc03)!=0x800||pw!=3||clk!=0||
++       pipe==~0u||(pipe&(EN|STATE))||port!=IDLE||func==~0u||(func&EN)||
++       aPipe==~0u||!(aPipe&EN)||aPort==~0u||!(aPort&EN)||old0==~0u||old1==~0u||
++       io.read(XeClock::EN)!=0||!valid(io,0x51004,0xe0000000,0x40000000)||
++       !valid(io,0x45404,0xff,0xff)||!valid(io,0x45504,~0u,0)||
++       !valid(io,HPD,1u<<17,1u<<17)||!valid(io,0x64c04,1u<<23,0)||
++       !valid(io,COMP,EN,EN)||!valid(io,0x61404,~0u,0)||
++       !valid(io,0x61420,EN,0)||!valid(io,XePacket::CTL,XePacket::OTHER,0)||
++       !valid(io,0x71080,0x3fu,0)||!valid(io,0x68980,EN,0)||!valid(io,0x68a80,EN,0))
++        return t;
++    for(unsigned i=0;i<7;++i)if(!valid(io,0x71180+0x100*i,EN,0))return t;
++    cl5=io.read(CL5);cl10=io.read(CL10);dw5=io.read(tx(5,0));
++    if(cl5==~0u||cl10==~0u||dw5==~0u)return t;
++    for(unsigned i=0;i<4;++i){
++        p[i]=io.read(pcs(i));d2[i]=io.read(tx(2,i));d4[i]=io.read(tx(4,i));d7[i]=io.read(tx(7,i));
++        if(p[i]==~0u||d2[i]==~0u||d4[i]==~0u||d7[i]==~0u||io.read(tx(5,i))!=dw5)return t;
++    }
++    for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i){saved[i]=io.read(regs[i]);if(saved[i]==~0u)return t;}
++    uint32_t c0=0,c1=0;if(!config(c0,c1))return t;
++    oldCtl=io.read(PCTL);oldSurf=io.read(PSURF);
++    if(oldCtl==~0u||oldSurf==~0u||(oldCtl&EN))return t;
++    for(unsigned i=0;i<sizeof(planeRegs)/sizeof(planeRegs[0]);++i){oldPlane[i]=io.read(planeRegs[i]);if(oldPlane[i]==~0u)return t;}
++    // No B buffer assignment is left behind by another client.
++    if(oldPlane[5]!=0)return t;
++    const uint32_t imageValues[]={stride,0,0x0437077fu,0,0x2000u,0x03df0000u,119,
++      wm,0,0,0,0,0,wm,0,0,oldPlane[16]&~0xc0000003u,oldPlane[17]&~0xc0000000u};
++    s.dirty=true;
++    do {
++        io.write(XeClock::EN,XeClock::PWR);power=true;t.phase=1;
++        if(!poll(io,XeClock::EN,XeClock::PSTATE,XeClock::PSTATE)){t.status=PowerFailed;break;}
++        io.write(XeClock::C0,c0);io.write(XeClock::C1,c1);pllCfg=true;
++        if(io.read(XeClock::C0)!=c0||io.read(XeClock::C1)!=c1){t.status=PLLFailed;break;}
++        io.write(XeClock::EN,XeClock::PWR|XeClock::PLL);pll=true;t.phase=2;
++        if(!poll(io,XeClock::EN,XeClock::LOCK,XeClock::LOCK)){t.status=PLLFailed;break;}
++        t.pll=io.read(XeClock::EN);
++        // Select DPLL1 for B, then ungate B in a distinct write. A is untouched.
++        io.write(MUX,(io.read(MUX)&~0xcu)|4u);(void)io.read(MUX);
++        io.write(MUX,io.read(MUX)&~0x800u);routed=true;
++        if(!valid(io,MUX,0xc0f,4)){t.status=PLLFailed;break;}
++        io.write(W,io.read(W)|8u);ddip=true;t.phase=3;
++        if(!poll(io,W,4,4)){t.status=DdiPowerFailed;break;}t.well=io.read(W);
++        io.write(TCLK,0x20000000u);transclk=true;
++        if(!valid(io,TCLK,0xf0000000u,0x20000000u)){t.status=DdiPowerFailed;break;}
++        // Configure B only, using firmware VBT HDMI level 4: swing=6, scalar=0x7f,
++        // cursor=0x37, post1=8, post2=0. Firmware compensation is retained.
++        // Group write for TX training as in i915; other lane values remain individual.
++        phy=true;t.phase=4;
++        for(unsigned i=0;i<4;++i)io.write(pcs(i),p[i]&~(1u<<26));
++        io.write(CL5,cl5|3u);
++        io.write(TX5G,dw5&~EN);
++        const uint32_t tx5=(dw5&~(EN|(3u<<29)|(7u<<18)|(7u<<3)))|(1u<<29)|(2u<<18)|(6u<<3);
++        io.write(TX5G,tx5);
++        for(unsigned i=0;i<4;++i) {
++            io.write(tx(2,i),(d2[i]&~0xb8ffu)|0x3098u);
++            io.write(tx(4,i),(d4[i]&~(EN|0x3ffffu))|(i?EN:0)|0x8037u);
++            io.write(tx(7,i),(d7[i]&~0x7f000000u)|0x7f000000u);
++        }
++        io.write(TX5G,tx5|EN);
++        io.write(CL10,cl10&~0xf0u);
++        if(!valid(io,tx(5,0),EN,EN)||!valid(io,CL10,0xf0u,0)){t.status=PhyFailed;break;}
++        timings=true;t.phase=5;
++        for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i){io.write(regs[i],vals[i]);(void)io.read(regs[i]);}
++        // Allocate B only after A is committed to the other slice.
++        for(unsigned i=0;i<sizeof(planeRegs)/sizeof(planeRegs[0]);++i){io.write(planeRegs[i],imageValues[i]);(void)io.read(planeRegs[i]);}
++        planeSetup=true;
++        // HSW+ per-transcoder HDMI infoframes are installed while the function is disabled.
++        if(native){
++            s.oldDip=io.read(XePacket::CTL);s.oldGcp=io.read(XePacket::GCP);
++            if(s.oldDip==~0u||(s.oldDip&XePacket::OTHER)||s.oldGcp==~0u){t.status=PacketFailed;break;}
++            bool good=true;
++            for(unsigned i=0;i<8;++i){s.oldAvi[i]=io.read(XePacket::AVI+4*i);if(s.oldAvi[i]==~0u)good=false;}
++            if(!good){t.status=PacketFailed;break;}
++            s.packets=true;
++            uint32_t words[8];XePacket::avi(words);
++            io.write(XePacket::CTL,s.oldDip&~XePacket::OWN);
++            io.write(XePacket::GCP,0);  // 8 bpc has no deep colour/phase bits
++            for(unsigned i=0;i<8;++i)io.write(XePacket::AVI+4*i,words[i]);
++            for(unsigned i=0;i<8;++i)if(io.read(XePacket::AVI+4*i)!=words[i])good=false;
++            if(!good||io.read(XePacket::GCP)!=0){t.status=PacketFailed;break;}
++            io.write(XePacket::CTL,s.oldDip|XePacket::OWN);
++            t.dip=io.read(XePacket::CTL);
++            if((t.dip&XePacket::OTHER)!=XePacket::OWN){t.status=PacketFailed;break;}
++        }
++        // HDMI mode=0, DVI mode=1; DDI B and positive sync unchanged.
++        io.write(FUNC,native?0x90030000u:0x91030000u);fun=true;t.link=io.read(FUNC);
++        if(t.link!=(native?0x90030000u:0x91030000u)){t.status=PacketFailed;break;}
++        io.write(PIPE,pipe|EN);active=true;
++        if(!poll(io,PIPE,STATE,STATE)){t.status=PipeFailed;break;}
++        t.pipe=io.read(PIPE);
++        io.write(BUF,EN);buffer=true;t.phase=6;
++        if(!poll(io,BUF,IDLE,0)){t.status=BufferFailed;break;}t.port=io.read(BUF);
++        t.line1=io.read(0x71000);io.delay();t.line2=io.read(0x71000);
++        if(io.read(0x701ac)!=surf||io.read(0x70188)!=stride){t.status=PlaneFailed;break;}
++        io.write(PCTL,0x84000008u);io.write(PSURF,surf);planeActive=true;t.phase=7;io.pause();
++        if(!valid(io,PCTL,EN,EN)||!poll(io,PLIVE,0xfffff000u,surf)){t.status=PlaneFailed;break;}
++        t.live=io.read(PLIVE);t.status=OK;t.phase=8;
++        s.running=true;
++        return t;
++    } while(false);
++    return finish(io,s);
++}
++template<class IO> Result health(IO &io,const Session &s,uint32_t bSurf=0xffffffffu) {
++    if(!s.running)return Refused;
++    if(!valid(io,HPD,1u<<17,1u<<17))return Removed;
++    if(io.read(FUNC)!=s.t.link||
++       (s.native&&!valid(io,XePacket::CTL,XePacket::OTHER,XePacket::OWN)))return PacketFailed;
++    if(io.read(0x701ac)!=s.t.surf||io.read(0x70188)!=s.stride||
++       !valid(io,0x70008,STATE|EN,STATE|EN)||!valid(io,PIPE,STATE|EN,STATE|EN)||
++       !valid(io,BUF,EN,EN)||!valid(io,PCTL,EN,EN)||
++       !valid(io,PLIVE,0xfffff000u,bSurf==0xffffffffu?s.t.surf:bSurf))return PlaneFailed;
++    return OK;
++}
++template<class IO> Trace finish(IO &io, Session &s) {
++    auto &t=s.t;
++    if(!s.dirty||s.failed)return t;
++    s.running=false;
++    // Mark failed unless the full cleanup reaches the verified end.
++    s.failed=true;
++    auto &pllA=s.pllA,&mux=s.mux,&pw=s.pw,&clk=s.clk,&pipe=s.pipe,&port=s.port,&func=s.func,&aPipe=s.aPipe,&aPort=s.aPort,&old0=s.old0,&old1=s.old1;
++    auto &cl5=s.cl5,&cl10=s.cl10,&dw5=s.dw5;
++    auto &p=s.p,&d2=s.d2,&d4=s.d4,&d7=s.d7;
++    auto &saved=s.saved;
++    auto &oldCtl=s.oldCtl,&oldSurf=s.oldSurf;
++    auto &oldPlane=s.oldPlane;
++    auto &planeSetup=s.planeSetup,&planeActive=s.planeActive,&power=s.power,&pllCfg=s.pllCfg,&pll=s.pll,&routed=s.routed,&ddip=s.ddip,&transclk=s.transclk,&phy=s.phy,&timings=s.timings,&fun=s.fun,&active=s.active,&buffer=s.buffer;
++    const auto surf=t.surf;
++    // Stop B scanout before shutting the pipe down or releasing A's slice2.
++    if(planeActive){io.write(PCTL,oldCtl&~EN);io.write(PSURF,surf);io.pause();io.pause();
++        if(!valid(io,PCTL,EN,0)){t.status=CleanupFailed;return t;}}
++    // Shutdown in the documented order. Never gate a clock feeding an active pipe.
++    if(active){io.write(PIPE,pipe&~EN);if(!poll(io,PIPE,STATE,0)){t.status=CleanupFailed;return t;}}
++    if(fun)io.write(FUNC,func);
++    if(buffer){io.write(BUF,0);if(!poll(io,BUF,IDLE,IDLE)){t.status=CleanupFailed;return t;}}
++    if(s.packets){
++        io.write(XePacket::CTL,s.oldDip&~XePacket::OWN);
++        if(!valid(io,XePacket::CTL,XePacket::OWN,0)){t.status=CleanupFailed;return t;}
++        for(unsigned i=0;i<8;++i)io.write(XePacket::AVI+4*i,s.oldAvi[i]);
++        io.write(XePacket::GCP,s.oldGcp);io.write(XePacket::CTL,s.oldDip);
++        bool ok=io.read(XePacket::CTL)==s.oldDip&&io.read(XePacket::GCP)==s.oldGcp;
++        for(unsigned i=0;i<8;++i)if(io.read(XePacket::AVI+4*i)!=s.oldAvi[i])ok=false;
++        if(!ok){t.status=CleanupFailed;return t;}
++    }
++    if(planeSetup){
++        for(unsigned i=0;i<sizeof(planeRegs)/sizeof(planeRegs[0]);++i)io.write(planeRegs[i],oldPlane[i]);
++        io.write(PCTL,oldCtl);io.write(PSURF,oldSurf);
++    }
++    if(timings)for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i)io.write(regs[i],saved[i]);
++    if(phy){
++        io.write(TX5G,dw5&~EN);
++        for(unsigned i=0;i<4;++i){io.write(pcs(i),p[i]);io.write(tx(2,i),d2[i]);io.write(tx(4,i),d4[i]);io.write(tx(7,i),d7[i]);}
++        io.write(TX5G,dw5);io.write(CL10,cl10);io.write(CL5,cl5);
++    }
++    if(transclk)io.write(TCLK,clk);
++    if(ddip){io.write(W,io.read(W)&~8u);if(!poll(io,W,4,0)){t.status=CleanupFailed;return t;}}
++    if(routed){io.write(MUX,io.read(MUX)|0x800u);io.write(MUX,(io.read(MUX)&~0xcu)|(mux&0xcu));}
++    if(pll){io.write(XeClock::EN,XeClock::PWR);if(!poll(io,XeClock::EN,XeClock::LOCK,0)){t.status=CleanupFailed;return t;}}
++    if(pllCfg){io.write(XeClock::C0,old0);io.write(XeClock::C1,old1);}
++    if(power){io.write(XeClock::EN,0);if(!poll(io,XeClock::EN,XeClock::PSTATE,0)){t.status=CleanupFailed;return t;}}
++    t.post=(io.read(PIPE)&(EN|STATE))|(io.read(BUF)&EN)|io.read(XeClock::EN);
++    if(t.post||(io.read(MUX)&0xc0fu)!=(mux&0xc0fu)||(io.read(W)&0xf)!=(pw&0xf)||io.read(TCLK)!=clk||
++       io.read(0x46010)!=pllA||io.read(0x70008)!=aPipe||io.read(0x64000)!=aPort||
++       io.read(XeClock::C0)!=old0||io.read(XeClock::C1)!=old1)t.status=CleanupFailed;
++    if(io.read(FUNC)!=func||io.read(PIPE)!=pipe||io.read(BUF)!=port||
++       io.read(PCTL)!=oldCtl||io.read(DDB)!=oldPlane[5])t.status=CleanupFailed;
++    if(planeSetup)for(unsigned i=0;i<sizeof(planeRegs)/sizeof(planeRegs[0]);++i)if(io.read(planeRegs[i])!=oldPlane[i])t.status=CleanupFailed;
++    if(timings) for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i)if(io.read(regs[i])!=saved[i])t.status=CleanupFailed;
++    if(phy) {
++       if(io.read(CL5)!=cl5||io.read(CL10)!=cl10)t.status=CleanupFailed;
++       for(unsigned i=0;i<4;++i) if(io.read(pcs(i))!=p[i]||io.read(tx(2,i))!=d2[i]||io.read(tx(4,i))!=d4[i]||io.read(tx(5,i))!=dw5||io.read(tx(7,i))!=d7[i])t.status=CleanupFailed;
++    }
++    if(t.status!=CleanupFailed){s.dirty=false;s.failed=false;}
++    return t;
++}
++template<class IO> Trace run(IO &io,uint32_t surf,uint32_t stride,uint32_t wm) {
++    Session s;auto t=begin(io,s,surf,stride,wm);
++    if(!s.running)return t;
++    for(unsigned i=0;i<200;++i){
++        auto st=health(io,s);if(st!=OK){s.t.status=st;break;}io.pause();
++    }
++    return finish(io,s);
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_modes.h b/kexts/XeGfxIntelFB/xefb_hdmi_modes.h
+new file mode 100644
+index 0000000..a37b348
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_modes.h
+@@ -0,0 +1,88 @@
++// Validate the exact 1920x1080 progressive 60 Hz class (CTA VIC16).
++// EDID 1.x + CTA-861 Video Data Block or exact 148.5 MHz detailed timing.
++#pragma once
++#include <stdint.h>
++namespace XeModes {
++inline bool checksum(const uint8_t *p) {
++    unsigned v=0;for(unsigned i=0;i<128;++i)v+=p[i];return (v&255)==0;
++}
++inline bool dtd1080(const uint8_t *d) {
++    const unsigned clk=d[0]|(unsigned(d[1])<<8);
++    const unsigned h=d[2]|(unsigned(d[4]&0xf0)<<4),hb=d[3]|(unsigned(d[4]&15)<<8);
++    const unsigned v=d[5]|(unsigned(d[7]&0xf0)<<4),vb=d[6]|(unsigned(d[7]&15)<<8);
++    const unsigned hs=d[8]|(unsigned(d[11]&0xc0)<<2),hw=d[9]|(unsigned(d[11]&0x30)<<4);
++    const unsigned vs=(d[10]>>4)|(unsigned(d[11]&0x0c)<<2),vw=(d[10]&15)|(unsigned(d[11]&3)<<4);
++    // Digital separate sync, positive H and V, progressive.
++    return clk==14850 && h==1920 && hb==280 && v==1080 && vb==45 &&
++           hs==88 && hw==44 && vs==4 && vw==5 && (d[17]&0x9e)==0x1e;
++}
++inline bool supports(const uint8_t *p,unsigned n) {
++    const uint8_t sig[]={0,255,255,255,255,255,255,0};
++    if(!p||(n!=128&&n!=256)||!checksum(p)||p[18]!=1||!(p[20]&0x80))return false;
++    for(unsigned i=0;i<8;++i)if(p[i]!=sig[i])return false;
++    // Do not claim to validate data that was not read. One CTA block max.
++    if(p[126]!=(n/128-1))return false;
++    bool found=false;
++    for(unsigned i=54;i<=108;i+=18)if(dtd1080(p+i))found=true;
++    if(n==128)return found;
++    const auto *c=p+128;
++    if(!checksum(c))return false;
++    if(c[0]!=2)return found;  // base DTD is sufficient; do not parse unknown extensions
++    unsigned end=c[2];
++    if(end==0)return found;
++    if(end<4||end>127)return false;
++    for(unsigned i=4;i<end;){
++        unsigned tag=c[i]>>5,len=c[i]&31;++i;
++        if(len>end-i)return false;
++        if(tag==2){for(unsigned j=0;j<len;++j)if((c[i+j]&127)==16)found=true;}
++        i+=len;
++    }
++    for(unsigned i=end;i+18<=127;i+=18)if(dtd1080(c+i))found=true;
++    return found;
++}
++inline int hex(char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;}
++inline bool decode(const char *s,uint8_t *out,unsigned &n) {
++    n=0;if(!s)return false;
++    const char pref[]="HDMI-V1 status=0 pin=2 bytes=";
++    for(unsigned i=0;i<sizeof(pref)-1;++i)if(s[i]!=pref[i])return false;
++    s+=sizeof(pref)-1;
++    unsigned size=0;
++    for(unsigned i=0;i<3;++i){if(s[i]<'0'||s[i]>'9')return false;size=size*10+unsigned(s[i]-'0');}
++    if(size!=128&&size!=256)return false;
++    s+=3;const char sep[]=" edid=";for(unsigned i=0;i<sizeof(sep)-1;++i)if(s[i]!=sep[i])return false;
++    s+=sizeof(sep)-1;
++    for(unsigned i=0;i<size;++i){
++        int a=hex(*s++);if(a<0)return false;
++        int b=hex(*s++);if(b<0)return false;
++        out[i]=uint8_t((a<<4)|b);
++    }
++    if(*s)return false;
++    n=size;return true;
++}
++// A valid HDMI VSDB identifies the HDMI sink. A DVI-only EDID retains DVI mode.
++inline bool hdmiSink(const uint8_t *p,unsigned n) {
++    if(n!=256||!supports(p,n)||p[128]!=2)return false;
++    const auto *c=p+128;const unsigned end=c[2];
++    if(end<4||end>127)return false;
++    for(unsigned i=4;i<end;){
++        unsigned tag=c[i]>>5,len=c[i]&31;++i;
++        if(len>end-i)return false;
++        if(tag==3&&len>=5&&c[i]==3&&c[i+1]==12&&c[i+2]==0)return true;
++        i+=len;
++    }
++    return false;
++}
++inline bool pcm48(const uint8_t *p,unsigned n) {
++    if(!hdmiSink(p,n))return false;
++    const auto *c=p+128;unsigned end=c[2];
++    for(unsigned i=4;i<end;){
++        unsigned tag=c[i]>>5,len=c[i]&31;++i;
++        if(len>end-i)return false;
++        if(tag==1&&len%3==0)for(unsigned j=0;j<len;j+=3)
++            if((c[i+j]>>3)==1&&(c[i+j]&7)>=1&&(c[i+j+1]&4)&&(c[i+j+2]&1))return true;
++        i+=len;
++    }
++    return (c[3]&0x40)!=0; // basic audio: LPCM stereo 32/44.1/48kHz 16-bit
++}
++inline bool accepts(const char *s){uint8_t b[256];unsigned n;return decode(s,b,n)&&supports(b,n);}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_native.h b/kexts/XeGfxIntelFB/xefb_hdmi_native.h
+new file mode 100644
+index 0000000..0f9556f
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_native.h
+@@ -0,0 +1,263 @@
++// V9 one-shot real external IOFramebuffer; storage and scanout owned by V8 parent.
++// No MMIO from this class, no audio association, no accelerator registration changes.
++#pragma once
++#include <IOKit/graphics/IOFramebuffer.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/IOTimerEventSource.h>
++#include "xefb_hdmi_surface.h"
++#include "xefb_hdmi_handoff.h"
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include "xefb_hdmi_modes.h"
++#include "../XeGfxAccel/nvrm_vram_abi.h"
++
++// An actual PM provider, unlike the V9/V10 bare IOService nub.
++// The hardware still belongs to the parent framebuffer; this service only forwards power-domain availability.
++class XeGfxDellHDMINub : public IOService {
++    OSDeclareDefaultStructors(XeGfxDellHDMINub)
++    uint32_t fOrdinal=0;
++public:
++    unsigned ordinal() const {return __atomic_load_n(&fOrdinal,__ATOMIC_ACQUIRE);}
++    bool start(IOService *p) override {
++        if(!p||!IOService::start(p))return false;
++        PMinit();p->joinPMtree(this);
++        static IOPMPowerState states[2]={
++          {kIOPMPowerStateVersion1,0,0,0,0,0,0,0,0,0,0,0},
++          {kIOPMPowerStateVersion1,kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn,0,0,0,0,0,0,0,0}};
++        if(registerPowerDriver(this,states,2)!=kIOReturnSuccess){PMstop();return false;}
++        changePowerStateTo(1);
++        registerService();return true;
++    }
++    IOReturn setPowerState(unsigned long n,IOService *) override {
++        __atomic_store_n(&fOrdinal,(uint32_t)n,__ATOMIC_RELEASE);
++        return kIOPMAckImplied;
++    }
++    void stop(IOService *p) override {PMstop();IOService::stop(p);}
++};
++OSDefineMetaClassAndStructors(XeGfxDellHDMINub,IOService)
++class XeGfxIntelHDMIFramebuffer : public IOFramebuffer {
++    OSDeclareDefaultStructors(XeGfxIntelHDMIFramebuffer)
++    struct Irq { IOFBInterruptProc proc=nullptr; OSObject *target=nullptr; void *ref=nullptr; bool enabled=false; };
++    Irq fVbl{}, fConnect{};
++    IOTimerEventSource *fTimer=nullptr;
++    IOWorkLoop *fLoop=nullptr;
++    bool fStopping=false, fLastOnline=true, fVblLastOnline=false;
++    XeHandoff::State fOnline;
++    uint32_t fWsOpened=0,fVblCount=0;
++    uint32_t fClientCount=0,fClientType=0,fClientResult=0,fEnableCount=0,fDdcCount=0,fPmOrdinal=0,fConnRegs=0,fConnCalls=0,fVblRegs=0,fVblEn=0,fVblDis=0,fVblPrime=0,fTimerTicks=0,fVblOn=0;
++    IOPhysicalAddress fPhys=0;void *fKva=nullptr;
++    uint8_t fEdid[256]={};unsigned fEdidLen=0;
++    bool online() const {return fOnline.online(mach_absolute_time());}
++    static void tick(OSObject *o,IOTimerEventSource *t) {
++        auto *f=static_cast<XeGfxIntelHDMIFramebuffer*>(o);
++        if(f->fStopping)return;
++        __atomic_add_fetch(&f->fTimerTicks,1,__ATOMIC_RELAXED);
++        f->fOnline.expire(mach_absolute_time());
++        const bool on=f->online();
++        if(f->fConnect.enabled&&f->fConnect.proc&&on!=f->fLastOnline){
++            f->fLastOnline=on;__atomic_add_fetch(&f->fConnCalls,1,__ATOMIC_RELAXED);f->fConnect.proc(f->fConnect.target,f->fConnect.ref);
++        }
++        // The framebuffer was opened while offline. Give the first connected frame a VBL,
++        // so IOGraphics can begin its normal throttle/reenable cycle. No forced continuous
++        // interrupts after an explicit disable while already online.
++        if(on&&!f->fVblLastOnline&&f->fVbl.proc){
++            f->fVbl.enabled=true;
++            __atomic_store_n(&f->fVblOn,1,__ATOMIC_RELEASE);
++            __atomic_add_fetch(&f->fVblPrime,1,__ATOMIC_RELAXED);
++        }
++        f->fVblLastOnline=on;
++        if(on&&f->fVbl.enabled&&f->fVbl.proc){
++            __atomic_add_fetch(&f->fVblCount,1,__ATOMIC_RELAXED);
++            f->fVbl.proc(f->fVbl.target,f->fVbl.ref);
++        }
++        if(!f->fStopping)t->setTimeoutUS(16667);
++    }
++    bool timer() {
++        if(fTimer)return true;
++        auto *wl=getWorkLoop();if(!wl)return false;
++        auto *t=IOTimerEventSource::timerEventSource(this,tick);
++        if(!t)return false;
++        if(wl->addEventSource(t)!=kIOReturnSuccess){t->release();return false;}
++        fTimer=t;fLoop=wl;fLoop->retain();fTimer->setTimeoutUS(16667);return true;
++    }
++public:
++    bool configure(IOPhysicalAddress phys,void *kva,const uint8_t *edid,unsigned n) {
++        if(!phys||!kva||(phys&0xfff)||!XeModes::supports(edid,n))return false;
++        fPhys=phys;fKva=kva;fEdidLen=n;bcopy(edid,fEdid,n);
++        return setProperty("IOMatchCategory","IOFramebuffer")&&
++               setProperty("IOFBDependentID",0x44454c4c48444d49ull,64)&&
++               setProperty("IOFBDependentIndex",0ull,32)&&
++               setProperty("XeFBDellHDMINative",kOSBooleanTrue);
++    }
++    void setOnline(bool on){fOnline.set(on);}
++    bool armHandoff(){
++        uint64_t deadline;clock_interval_to_deadline(90,kSecondScale,&deadline);
++        return fOnline.arm(mach_absolute_time(),deadline);
++    }
++    bool holdHandoff(){return fOnline.pause(mach_absolute_time());}
++    unsigned handoffState(){fOnline.expire(mach_absolute_time());return fOnline.get();}
++    bool sameEdid(const uint8_t *e,unsigned n) const {return e&&n==fEdidLen&&!memcmp(e,fEdid,n);}
++    unsigned connRegs() const {return __atomic_load_n(&fConnRegs,__ATOMIC_ACQUIRE);}
++    unsigned connCalls() const {return __atomic_load_n(&fConnCalls,__ATOMIC_ACQUIRE);}
++    unsigned opened() const {return __atomic_load_n(&fWsOpened,__ATOMIC_ACQUIRE);}
++    unsigned vbls() const {return __atomic_load_n(&fVblCount,__ATOMIC_ACQUIRE);}
++    unsigned vblRegs() const {return __atomic_load_n(&fVblRegs,__ATOMIC_ACQUIRE);}
++    unsigned vblEn() const {return __atomic_load_n(&fVblEn,__ATOMIC_ACQUIRE);}
++    unsigned vblDis() const {return __atomic_load_n(&fVblDis,__ATOMIC_ACQUIRE);}
++    unsigned vblPrime() const {return __atomic_load_n(&fVblPrime,__ATOMIC_ACQUIRE);}
++    unsigned timerTicks() const {return __atomic_load_n(&fTimerTicks,__ATOMIC_ACQUIRE);}
++    unsigned vblOn() const {return __atomic_load_n(&fVblOn,__ATOMIC_ACQUIRE);}
++    unsigned clients() const {return __atomic_load_n(&fClientCount,__ATOMIC_ACQUIRE);}
++    unsigned clientType() const {return __atomic_load_n(&fClientType,__ATOMIC_ACQUIRE);}
++    unsigned clientResult() const {return __atomic_load_n(&fClientResult,__ATOMIC_ACQUIRE);}
++    unsigned enables() const {return __atomic_load_n(&fEnableCount,__ATOMIC_ACQUIRE);}
++    unsigned ddcReads() const {return __atomic_load_n(&fDdcCount,__ATOMIC_ACQUIRE);}
++    unsigned powerOrdinal() const {return __atomic_load_n(&fPmOrdinal,__ATOMIC_ACQUIRE);}
++    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **out) override {
++        __atomic_add_fetch(&fClientCount,1,__ATOMIC_RELAXED);
++        __atomic_store_n(&fClientType,type,__ATOMIC_RELEASE);
++        const IOReturn result=IOFramebuffer::newUserClient(task,security,type,out);
++        __atomic_store_n(&fClientResult,(uint32_t)result,__ATOMIC_RELEASE);return result;
++    }
++    bool start(IOService *p) override {
++        if(!fPhys||!fEdidLen||!online())return false;
++        if(!IOFramebuffer::start(p))return false;
++        static IOPMPowerState states[2]={
++          {kIOPMPowerStateVersion1,0,0,0,0,0,0,0,0,0,0,0},
++          {kIOPMPowerStateVersion1,kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn,0,0,0,0,0,0,0,0}};
++        registerPowerDriver(this,states,2);
++        changePowerStateTo(1);
++        return true;
++    }
++    void stop(IOService *p) override {
++        setOnline(false);fStopping=true;
++        if(fTimer){fTimer->cancelTimeout();fLoop->removeEventSource(fTimer);fTimer->release();fTimer=nullptr;fLoop->release();fLoop=nullptr;}
++        IOFramebuffer::stop(p);
++    }
++    IOReturn enableController() override{
++        __atomic_add_fetch(&fEnableCount,1,__ATOMIC_RELAXED);
++        return fPhys?kIOReturnSuccess:kIOReturnNotReady;
++    }
++    bool isConsoleDevice() override{return false;}
++    IODeviceMemory *getApertureRange(IOPixelAperture a) override{
++        return a==kIOFBSystemAperture&&fPhys?IODeviceMemory::withRange(fPhys,XeSurface::BYTES):nullptr;
++    }
++    IOReturn callPlatformFunction(const OSSymbol *fn,bool wait,void *p1,void *p2,void *p3,void *p4) override{
++        if(fn&&fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)){
++            auto *q=static_cast<NVRMVramRequest*>(p1);
++            if(!q||q->version!=NVRM_VRAM_ABI_VERSION)return kIOReturnBadArgument;
++            if(!online()||!fPhys||!fKva)return kIOReturnNotReady;
++            q->kva=fKva;q->phys=fPhys;q->size=q->actualSize=XeSurface::BYTES;
++            q->width=XeSurface::WIDTH;q->height=XeSurface::HEIGHT;q->pitch=XeSurface::PITCH;
++            return kIOReturnSuccess;
++        }
++        return IOFramebuffer::callPlatformFunction(fn,wait,p1,p2,p3,p4);
++    }
++    IODeviceMemory *getVRAMRange() override{return getApertureRange(kIOFBSystemAperture);}
++    const char *getPixelFormats() override{return IO32BitDirectPixels "\0";}
++    IOItemCount getDisplayModeCount() override{return 1;}
++    IOReturn getDisplayModes(IODisplayModeID *m) override{if(!m)return kIOReturnBadArgument;m[0]=1;return kIOReturnSuccess;}
++    IOReturn getInformationForDisplayMode(IODisplayModeID m,IODisplayModeInformation *i) override{
++        if(m!=1||!i)return kIOReturnBadArgument;
++        bzero(i,sizeof(*i));i->nominalWidth=1920;i->nominalHeight=1080;i->refreshRate=60u<<16;
++        i->maxDepthIndex=0;i->flags=kDisplayModeValidFlag|kDisplayModeSafeFlag|kDisplayModeDefaultFlag;return kIOReturnSuccess;
++    }
++    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID,IOIndex) override{return 0;}
++    IOReturn getPixelInformation(IODisplayModeID m,IOIndex d,IOPixelAperture a,IOPixelInformation *i) override{
++        if(m!=1||d||a!=kIOFBSystemAperture||!i)return kIOReturnUnsupportedMode;
++        bzero(i,sizeof(*i));i->bytesPerRow=XeSurface::PITCH;i->bitsPerPixel=32;i->pixelType=kIORGBDirectPixels;
++        i->componentCount=3;i->bitsPerComponent=8;i->componentMasks[0]=0xff0000;
++        i->componentMasks[1]=0xff00;i->componentMasks[2]=0xff;
++        strlcpy(i->pixelFormat,IO32BitDirectPixels,sizeof i->pixelFormat);
++        i->activeWidth=1920;i->activeHeight=1080;return kIOReturnSuccess;
++    }
++    IOReturn getCurrentDisplayMode(IODisplayModeID *m,IOIndex *d) override{
++        if(!m||!d)return kIOReturnBadArgument;*m=1;*d=0;return kIOReturnSuccess;
++    }
++    IOReturn getStartupDisplayMode(IODisplayModeID *m,IOIndex *d) override{return getCurrentDisplayMode(m,d);}
++    IOReturn getTimingInfoForDisplayMode(IODisplayModeID m,IOTimingInformation *i) override{
++        if(m!=1||!i)return kIOReturnUnsupportedMode;
++        bzero(i,sizeof(*i));i->appleTimingID=kIOTimingIDInvalid;
++        auto &d=i->detailedInfo.v2;d.pixelClock=d.minPixelClock=d.maxPixelClock=148500000ull;
++        d.horizontalActive=1920;d.horizontalBlanking=280;d.horizontalSyncOffset=88;d.horizontalSyncPulseWidth=44;
++        d.verticalActive=1080;d.verticalBlanking=45;d.verticalSyncOffset=4;d.verticalSyncPulseWidth=5;
++        i->flags=kIODetailedTimingValid;return kIOReturnSuccess;
++    }
++    IOReturn setDisplayMode(IODisplayModeID m,IOIndex d) override{return m==1&&!d?kIOReturnSuccess:kIOReturnUnsupportedMode;}
++    IOReturn setStartupDisplayMode(IODisplayModeID m,IOIndex d) override{return setDisplayMode(m,d);}
++    IOItemCount getConnectionCount() override{return 1;}
++    bool hasDDCConnect(IOIndex i) override{return i==0&&online();}
++    IOReturn getDDCBlock(IOIndex i,UInt32 block,IOSelect t,IOOptionBits,UInt8 *data,IOByteCount *len) override{
++        if(i||t!=kIODDCBlockTypeEDID||!online()||!block||block>fEdidLen/128||!data||!len||*len<128)return kIOReturnUnsupported;
++        __atomic_add_fetch(&fDdcCount,1,__ATOMIC_RELAXED);
++        bcopy(fEdid+(block-1)*128,data,128);*len=128;return kIOReturnSuccess;
++    }
++    IOReturn getAttributeForConnection(IOIndex i,IOSelect a,uintptr_t *v) override{
++        if(i)return kIOReturnBadArgument;
++        if(a==kConnectionSupportsHLDDCSense)return kIOReturnSuccess;
++        if(!v)return kIOReturnBadArgument;
++        switch(a){
++          case kConnectionEnable:case kConnectionCheckEnable:*v=online()?1:0;return kIOReturnSuccess;
++          case kConnectionFlags:*v=0;return kIOReturnSuccess;
++          case kConnectionColorModesSupported:case kConnectionColorMode:*v=1;return kIOReturnSuccess;
++          case kConnectionColorDepthsSupported:case kConnectionControllerColorDepth:case kConnectionControllerDepthsSupported:*v=2;return kIOReturnSuccess;
++          default:return IOFramebuffer::getAttributeForConnection(i,a,v);
++        }
++    }
++    IOReturn setAttributeForConnection(IOIndex i,IOSelect a,uintptr_t v) override{
++        if(i)return kIOReturnBadArgument;
++        switch(a){
++          case kConnectionProbe:return online()?kIOReturnSuccess:kIOReturnNotReady;
++          case kConnectionPower:case kConnectionColorMode:case kConnectionControllerColorDepth:
++          case kConnectionDisplayFlags:case kConnectionFlags:return kIOReturnSuccess;
++          default:return IOFramebuffer::setAttributeForConnection(i,a,v);
++        }
++    }
++    IOReturn connectFlags(IOIndex i,IODisplayModeID m,IOOptionBits *v) override{
++        if(i||m!=1||!v)return kIOReturnBadArgument;*v=kDisplayModeValidFlag|kDisplayModeSafeFlag|kDisplayModeDefaultFlag;return kIOReturnSuccess;
++    }
++    IOReturn getAttribute(IOSelect a,uintptr_t *v) override{
++        if(a==kIOHardwareCursorAttribute){if(v)*v=0;return kIOReturnSuccess;}
++        return IOFramebuffer::getAttribute(a,v);
++    }
++    IOReturn setAttribute(IOSelect a,uintptr_t v) override{
++        if(a==kIOWindowServerActiveAttribute){__atomic_store_n(&fWsOpened,(uint32_t)v,__ATOMIC_RELEASE);return kIOReturnSuccess;}
++        return IOFramebuffer::setAttribute(a,v);
++    }
++    IOReturn setPowerState(unsigned long ord,IOService *) override{
++        __atomic_store_n(&fPmOrdinal,(uint32_t)ord,__ATOMIC_RELEASE);
++        handleEvent(ord?kIOFBNotifyDidPowerOn:kIOFBNotifyWillPowerOff);return kIOPMAckImplied;
++    }
++    IOReturn registerForInterruptType(IOSelect a,IOFBInterruptProc proc,OSObject *target,void *ref,void **iref) override{
++        auto *q=a==kIOFBVBLInterruptType?&fVbl:a==kIOFBConnectInterruptType?&fConnect:nullptr;
++        if(!q||q->proc||!proc||!iref||fStopping||!timer())return kIOReturnUnsupported;
++        const bool connect=q==&fConnect;
++        *q={proc,target,ref,true};
++        if(connect){fLastOnline=online();__atomic_add_fetch(&fConnRegs,1,__ATOMIC_RELAXED);}
++        else {
++            // Like the existing NMIntelFB callback, VBL starts armed but never fires offline.
++            __atomic_add_fetch(&fVblRegs,1,__ATOMIC_RELAXED);
++            __atomic_store_n(&fVblOn,1,__ATOMIC_RELEASE);
++        }
++        *iref=q;return kIOReturnSuccess;
++    }
++    IOReturn unregisterInterrupt(void *ref) override{
++        if(ref==&fVbl){fVbl={};__atomic_store_n(&fVblOn,0,__ATOMIC_RELEASE);}else if(ref==&fConnect)fConnect={};else return kIOReturnBadArgument;
++        return kIOReturnSuccess;
++    }
++    IOReturn setInterruptState(void *ref,UInt32 state) override{
++        if(ref==&fVbl){
++            fVbl.enabled=state!=0;
++            __atomic_store_n(&fVblOn,state?1u:0u,__ATOMIC_RELEASE);
++            if(state)__atomic_add_fetch(&fVblEn,1,__ATOMIC_RELAXED);
++            else __atomic_add_fetch(&fVblDis,1,__ATOMIC_RELAXED);
++        }else if(ref==&fConnect)fConnect.enabled=state!=0;else return kIOReturnBadArgument;
++        return kIOReturnSuccess;
++    }
++    IOReturn setGammaTable(UInt32,UInt32,UInt32,void *) override{return kIOReturnSuccess;}
++    IOReturn setGammaTable(UInt32,UInt32,UInt32,void *,bool) override{return kIOReturnSuccess;}
++    IOReturn setCLUTWithEntries(IOColorEntry *,UInt32,UInt32,IOOptionBits) override{return kIOReturnSuccess;}
++    IOReturn setApertureEnable(IOPixelAperture,IOOptionBits) override{return kIOReturnSuccess;}
++};
++OSDefineMetaClassAndStructors(XeGfxIntelHDMIFramebuffer,IOFramebuffer)
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_packet.h b/kexts/XeGfxIntelFB/xefb_hdmi_packet.h
+new file mode 100644
+index 0000000..4252a01
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_packet.h
+@@ -0,0 +1,17 @@
++// Intel HSW+ DIP RAM layout, per Linux i915 intel_hdmi.c and i915_reg.h.
++// CTA AVI for 1920x1080p60 RGB full range, 16:9, no pixel repetition.
++#pragma once
++#include <stdint.h>
++namespace XePacket {
++constexpr uint32_t CTL=0x61200,GCP=0x61210,AVI=0x61220;
++constexpr uint32_t AVI_EN=1u<<12,GCP_EN=1u<<16,OWN=AVI_EN|GCP_EN;
++constexpr uint32_t OTHER=0x91f11111u; // all B packet enable bits, including legacy guards
++inline void avi(uint32_t (&words)[8]) {
++    uint8_t b[32]={0x82,2,13,0,0,2,0x20,8,16};
++    // HB0..HB2 + payload, deliberately exclude byte 3 (hardware ECC).
++    unsigned sum=0;for(unsigned i=0;i<18;++i)sum+=b[i];
++    b[4]=uint8_t(0u-sum);
++    for(unsigned i=0;i<8;++i)words[i]=uint32_t(b[4*i])|(uint32_t(b[4*i+1])<<8)|
++        (uint32_t(b[4*i+2])<<16)|(uint32_t(b[4*i+3])<<24);
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_signal.h b/kexts/XeGfxIntelFB/xefb_hdmi_signal.h
+new file mode 100644
+index 0000000..46237e9
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_signal.h
+@@ -0,0 +1,129 @@
++// Dell 5510: bounded DVI-compatible TMDS white field over the physical HDMI.
++// Linux v6.12 intel_ddi.c, intel_combo_phy_regs.h, intel_dpll_mgr.c,
++// intel_display.c, intel_display_power_well.c, intel_color_regs.h.
++// No plane, GGTT, EDID write, audio, hotplug interrupt, or panel-A writes.
++#pragma once
++#include "xefb_hdmi_clock.h"
++namespace XeSignal {
++constexpr uint32_t MUX=0x164280, W=0x45454, TCLK=0x46144, FUNC=0x61400,
++    PIPE=0x71008, BUF=0x64100, CL5=0x6c014, CL10=0x6c028,
++    TX5G=0x6c694, COMP=0x6c100, BOTTOM=0x71034, HPD=0xc4000;
++constexpr uint32_t EN=1u<<31, STATE=1u<<30, IDLE=1u<<7;
++constexpr uint32_t regs[]={0x61000,0x61004,0x61008,0x6100c,0x61010,0x61014,
++    0x61028,0x6102c,0x6101c,0x71030,BOTTOM};
++constexpr uint32_t pair(unsigned first,unsigned last){return ((last-1)<<16)|(first-1);}
++constexpr uint32_t vals[]={pair(1360,1792),pair(1360,1792),pair(1424,1536),
++    pair(768,795),pair(768,795),pair(771,777),0,0,((1360-1)<<16)|(768-1),0x100,0x3fffffffu};
++constexpr uint32_t pcs(unsigned i){return 0x6c804+0x100*i;}
++constexpr uint32_t tx(unsigned dw,unsigned i){return 0x6c880+4*dw+0x100*i;}
++enum Result { OK, Refused, PowerFailed, PLLFailed, DdiPowerFailed, PhyFailed, PipeFailed, BufferFailed, Removed, CleanupFailed };
++struct Trace { uint32_t status=Refused,phase=0,pll=0,well=0,pipe=0,port=0,line1=0,line2=0,post=0; };
++template<class IO> bool poll(IO &io,uint32_t r,uint32_t mask,uint32_t wanted) {
++    for(unsigned i=0;i<=20;++i){uint32_t v=io.read(r);if(v==~0u)return false;if((v&mask)==wanted)return true;if(i<20)io.delay();}
++    return false;
++}
++template<class IO> bool valid(IO &io,uint32_t r,uint32_t mask,uint32_t expected) {
++    uint32_t v=io.read(r);return v!=~0u && (v&mask)==expected;
++}
++template<class IO> Trace run(IO &io) {
++    Trace t;
++    const uint32_t pllA=io.read(0x46010),mux=io.read(MUX),pw=io.read(W),clk=io.read(TCLK),
++        pipe=io.read(PIPE),port=io.read(BUF),func=io.read(FUNC),aPipe=io.read(0x70008),aPort=io.read(0x64000),
++        old0=io.read(XeClock::C0),old1=io.read(XeClock::C1);
++    if(pllA!=0xcc000000||mux==~0u||(mux&0xc03)!=0x800||pw!=3||clk!=0||
++       pipe==~0u||(pipe&(EN|STATE))||port!=IDLE||func==~0u||(func&EN)||
++       aPipe==~0u||!(aPipe&EN)||aPort==~0u||!(aPort&EN)||old0==~0u||old1==~0u||
++       io.read(XeClock::EN)!=0||!valid(io,0x51004,0xe0000000,0x40000000)||
++       !valid(io,0x45404,0xff,0xff)||!valid(io,0x45504,~0u,0)||
++       !valid(io,HPD,1u<<17,1u<<17)||!valid(io,0x64c04,1u<<23,0)||
++       !valid(io,COMP,EN,EN)||!valid(io,0x61404,~0u,0)||
++       !valid(io,0x61420,EN,0)||!valid(io,0x61200,0x90f11111u,0)||
++       !valid(io,0x71080,0x3fu,0)||!valid(io,0x68980,EN,0)||!valid(io,0x68a80,EN,0))
++        return t;
++    for(unsigned i=0;i<7;++i)if(!valid(io,0x71180+0x100*i,EN,0))return t;
++    const uint32_t cl5=io.read(CL5),cl10=io.read(CL10),dw5=io.read(tx(5,0));
++    uint32_t p[4],d2[4],d4[4],d7[4],saved[sizeof(regs)/sizeof(regs[0])];
++    if(cl5==~0u||cl10==~0u||dw5==~0u)return t;
++    for(unsigned i=0;i<4;++i){
++        p[i]=io.read(pcs(i));d2[i]=io.read(tx(2,i));d4[i]=io.read(tx(4,i));d7[i]=io.read(tx(7,i));
++        if(p[i]==~0u||d2[i]==~0u||d4[i]==~0u||d7[i]==~0u||io.read(tx(5,i))!=dw5)return t;
++    }
++    for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i){saved[i]=io.read(regs[i]);if(saved[i]==~0u)return t;}
++    uint32_t c0=0,c1=0;if(!XeClock::config(85500,c0,c1))return t;
++    bool power=false,pllCfg=false,pll=false,routed=false,ddip=false,transclk=false,phy=false,timings=false,fun=false,active=false,buffer=false;
++    do {
++        io.write(XeClock::EN,XeClock::PWR);power=true;t.phase=1;
++        if(!poll(io,XeClock::EN,XeClock::PSTATE,XeClock::PSTATE)){t.status=PowerFailed;break;}
++        io.write(XeClock::C0,c0);io.write(XeClock::C1,c1);pllCfg=true;
++        if(io.read(XeClock::C0)!=c0||io.read(XeClock::C1)!=c1){t.status=PLLFailed;break;}
++        io.write(XeClock::EN,XeClock::PWR|XeClock::PLL);pll=true;t.phase=2;
++        if(!poll(io,XeClock::EN,XeClock::LOCK,XeClock::LOCK)){t.status=PLLFailed;break;}
++        t.pll=io.read(XeClock::EN);
++        // Select DPLL1 for B, then ungate B in a distinct write. A is untouched.
++        io.write(MUX,(io.read(MUX)&~0xcu)|4u);(void)io.read(MUX);
++        io.write(MUX,io.read(MUX)&~0x800u);routed=true;
++        if(!valid(io,MUX,0xc0f,4)){t.status=PLLFailed;break;}
++        io.write(W,io.read(W)|8u);ddip=true;t.phase=3;
++        if(!poll(io,W,4,4)){t.status=DdiPowerFailed;break;}t.well=io.read(W);
++        io.write(TCLK,0x20000000u);transclk=true;
++        if(!valid(io,TCLK,0xf0000000u,0x20000000u)){t.status=DdiPowerFailed;break;}
++        // Configure B only, using firmware VBT HDMI level 4: swing=6, scalar=0x7f,
++        // cursor=0x37, post1=8, post2=0. Firmware compensation is retained.
++        // Group write for TX training as in i915; other lane values remain individual.
++        phy=true;t.phase=4;
++        for(unsigned i=0;i<4;++i)io.write(pcs(i),p[i]&~(1u<<26));
++        io.write(CL5,cl5|3u);
++        io.write(TX5G,dw5&~EN);
++        const uint32_t tx5=(dw5&~(EN|(3u<<29)|(7u<<18)|(7u<<3)))|(1u<<29)|(2u<<18)|(6u<<3);
++        io.write(TX5G,tx5);
++        for(unsigned i=0;i<4;++i) {
++            io.write(tx(2,i),(d2[i]&~0xb8ffu)|0x3098u);
++            io.write(tx(4,i),(d4[i]&~(EN|0x3ffffu))|(i?EN:0)|0x8037u);
++            io.write(tx(7,i),(d7[i]&~0x7f000000u)|0x7f000000u);
++        }
++        io.write(TX5G,tx5|EN);
++        io.write(CL10,cl10&~0xf0u);
++        if(!valid(io,tx(5,0),EN,EN)||!valid(io,CL10,0xf0u,0)){t.status=PhyFailed;break;}
++        timings=true;t.phase=5;
++        for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i){io.write(regs[i],vals[i]);(void)io.read(regs[i]);}
++        // DVI-compatible TMDS avoids AVI/HDMI data islands during the white-field test.
++        io.write(FUNC,0x91030000u);fun=true;
++        io.write(PIPE,pipe|EN);active=true;
++        if(!poll(io,PIPE,STATE,STATE)){t.status=PipeFailed;break;}
++        t.pipe=io.read(PIPE);
++        io.write(BUF,EN);buffer=true;t.phase=6;
++        if(!poll(io,BUF,IDLE,0)){t.status=BufferFailed;break;}t.port=io.read(BUF);
++        t.line1=io.read(0x71000);io.delay();t.line2=io.read(0x71000);
++        // No CPU or GPU framebuffer reference: the pipe bottom colour is white.
++        t.status=OK;t.phase=7;
++        for(unsigned i=0;i<80;++i){if(!valid(io,HPD,1u<<17,1u<<17)){t.status=Removed;break;}io.pause();}
++    } while(false);
++    // Shutdown in the documented order. Never gate a clock feeding an active pipe.
++    if(active){io.write(PIPE,pipe&~EN);if(!poll(io,PIPE,STATE,0)){t.status=CleanupFailed;return t;}}
++    if(fun)io.write(FUNC,func);
++    if(buffer){io.write(BUF,0);if(!poll(io,BUF,IDLE,IDLE)){t.status=CleanupFailed;return t;}}
++    if(timings)for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i)io.write(regs[i],saved[i]);
++    if(phy){
++        io.write(TX5G,dw5&~EN);
++        for(unsigned i=0;i<4;++i){io.write(pcs(i),p[i]);io.write(tx(2,i),d2[i]);io.write(tx(4,i),d4[i]);io.write(tx(7,i),d7[i]);}
++        io.write(TX5G,dw5);io.write(CL10,cl10);io.write(CL5,cl5);
++    }
++    if(transclk)io.write(TCLK,clk);
++    if(ddip){io.write(W,io.read(W)&~8u);if(!poll(io,W,4,0)){t.status=CleanupFailed;return t;}}
++    if(routed){io.write(MUX,io.read(MUX)|0x800u);io.write(MUX,(io.read(MUX)&~0xcu)|(mux&0xcu));}
++    if(pll){io.write(XeClock::EN,XeClock::PWR);if(!poll(io,XeClock::EN,XeClock::LOCK,0)){t.status=CleanupFailed;return t;}}
++    if(pllCfg){io.write(XeClock::C0,old0);io.write(XeClock::C1,old1);}
++    if(power){io.write(XeClock::EN,0);if(!poll(io,XeClock::EN,XeClock::PSTATE,0)){t.status=CleanupFailed;return t;}}
++    t.post=(io.read(PIPE)&(EN|STATE))|(io.read(BUF)&EN)|io.read(XeClock::EN);
++    if(t.post||(io.read(MUX)&0xc0fu)!=(mux&0xc0fu)||(io.read(W)&0xf)!=(pw&0xf)||io.read(TCLK)!=clk||
++       io.read(0x46010)!=pllA||io.read(0x70008)!=aPipe||io.read(0x64000)!=aPort||
++       io.read(XeClock::C0)!=old0||io.read(XeClock::C1)!=old1)t.status=CleanupFailed;
++    if(io.read(FUNC)!=func||io.read(PIPE)!=pipe||io.read(BUF)!=port) t.status=CleanupFailed;
++    if(timings) for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i)if(io.read(regs[i])!=saved[i])t.status=CleanupFailed;
++    if(phy) {
++       if(io.read(CL5)!=cl5||io.read(CL10)!=cl10)t.status=CleanupFailed;
++       for(unsigned i=0;i<4;++i) if(io.read(pcs(i))!=p[i]||io.read(tx(2,i))!=d2[i]||io.read(tx(4,i))!=d4[i]||io.read(tx(5,i))!=dw5||io.read(tx(7,i))!=d7[i])t.status=CleanupFailed;
++    }
++    return t;
++}
++}
+diff --git a/kexts/XeGfxIntelFB/xefb_hdmi_surface.h b/kexts/XeGfxIntelFB/xefb_hdmi_surface.h
+new file mode 100644
+index 0000000..d905f9d
+--- /dev/null
++++ b/kexts/XeGfxIntelFB/xefb_hdmi_surface.h
+@@ -0,0 +1,45 @@
++// Prove independent B scanout without changing framebuffer A or registering a macOS display.
++#pragma once
++#include <stdint.h>
++namespace XeSurface {
++constexpr uint32_t WIDTH=1920,HEIGHT=1080,PITCH=WIDTH*4,BYTES=PITCH*HEIGHT;
++constexpr uint32_t A_LIVE=0x701ac,B_LIVE=0x711ac,B_SURF=0x7119c,
++    A_STRIDE=0x70188,B_STRIDE=0x71188,B_CTL=0x71180,B_PIPE=0x71008,HPD=0xc4000,TOP=0xfff60000u;
++enum Result {OK,Refused,MapFailed,FetchFailed,Removed,RestoreFailed,UnmapFailed};
++struct Trace {uint32_t status=Refused,offset=0,oldA=0,oldB=0,shown=0,restored=0,frames=0;};
++inline bool range(uint64_t off,uint32_t a){
++    return off&&!(off&0x3ffffu)&&off<TOP&&BYTES<=TOP-off&&
++        (off>=uint64_t(a)+BYTES||off+BYTES<=a);
++}
++inline uint32_t pixel(unsigned x,unsigned y) {
++    const uint32_t colors[]={0x00ff0000,0x0000ff00,0x000000ff,0x00ffffff};
++    return y<HEIGHT/2?colors[x/(WIDTH/4)]:colors[3-x/(WIDTH/4)];
++}
++template<class IO> bool waitLive(IO &io,uint32_t off){
++    for(unsigned i=0;i<100;++i){if(io.read(B_LIVE)==off)return true;io.delay();}
++    return false;
++}
++template<class IO> Trace probe(IO &io,uint64_t off){
++    Trace t;t.oldA=io.read(A_LIVE);t.oldB=io.read(B_LIVE);
++    if(t.oldA==~0u||t.oldB!=t.oldA||!range(off,t.oldA)||
++       io.read(B_SURF)!=t.oldB||io.read(A_STRIDE)!=0x78||io.read(B_STRIDE)!=0x78||
++       io.read(B_CTL)!=0x84000008u||(io.read(B_PIPE)&0xc0000000u)!=0xc0000000u||
++       !(io.read(HPD)&0x20000u))return t;
++    t.offset=uint32_t(off);
++    io.write(B_SURF,t.offset);
++    if(!waitLive(io,t.offset))t.status=FetchFailed;
++    else {
++        t.shown=io.read(B_LIVE);t.status=OK;
++        for(unsigned i=0;i<40;++i){
++            if(!(io.read(HPD)&0x20000u)){t.status=Removed;break;}
++            if(io.read(A_LIVE)!=t.oldA||io.read(B_LIVE)!=t.offset){t.status=FetchFailed;break;}
++            io.pause();++t.frames;
++        }
++    }
++    // Never let the caller unmap until the original B surface has latched.
++    io.write(B_SURF,t.oldB);
++    t.restored=waitLive(io,t.oldB)?1:0;
++    if(!t.restored)t.status=RestoreFailed;
++    return t;
++}
++}

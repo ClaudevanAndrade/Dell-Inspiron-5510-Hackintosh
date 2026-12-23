@@ -1,3 +1,5 @@
+[English version](../en/docs/power-and-roadmap.md) | [Índice](../README.md)
+
 # Energia, estabilidade e roadmap
 
 ## Auditoria da CPU / iGPU (novembro–dezembro 2026)

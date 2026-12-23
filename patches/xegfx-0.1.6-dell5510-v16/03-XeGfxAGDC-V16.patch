@@ -1,0 +1,227 @@
+diff --git a/build/build_xegfxagdc.sh b/build/build_xegfxagdc.sh
+index 788f1cc..40fa3c6 100755
+--- a/build/build_xegfxagdc.sh
++++ b/build/build_xegfxagdc.sh
+@@ -6,7 +6,7 @@
+ set -uo pipefail
+ REPO=$(cd "$(dirname "$0")/.." && pwd); D="$REPO/kexts/XeGfxAGDC"
+ B="${OUTROOT:-$HOME/src/XeGfx-build/kexts}/XeGfxAGDC"; rm -rf "$B"; mkdir -p "$B/XeGfxAGDC.kext/Contents/MacOS"
+-SDK="$(xcrun --show-sdk-path)"; KHDR="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
++SDK="${SDKROOT:-$(xcrun --show-sdk-path)}"; KHDR="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
+ xcrun clang++ -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$D" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
+   -DNMX_XEGFX -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -Wall -Wno-unused-parameter \
+   -Wno-inconsistent-missing-override -Wno-unused-function -O2 \
+diff --git a/kexts/XeGfxAGDC/nvrm-agdc.cpp b/kexts/XeGfxAGDC/nvrm-agdc.cpp
+index ea32348..60e56bc 100644
+--- a/kexts/XeGfxAGDC/nvrm-agdc.cpp
++++ b/kexts/XeGfxAGDC/nvrm-agdc.cpp
+@@ -75,6 +75,9 @@ extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS;
+ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+ #include "AppleGraphicsDeviceControl_re.h"
+ #include "nvrm-agdc-k5.h"
++#ifdef NMX_XEGFX
++#include "xedell_agdc.h"
++#endif
+ #pragma pack(push, 1)
+ struct NVAGDCVendorInfo {
+     uint32_t version;
+@@ -122,6 +125,8 @@ static SInt64 gAgdcRescans = 0;
+ enum { kAgdcMaxFB = 4 };
+ static IOService *gAgdcFB[kAgdcMaxFB];
+ static unsigned  gAgdcNFB = 0;
++static unsigned agdcCount(){return __atomic_load_n(&gAgdcNFB,__ATOMIC_ACQUIRE);}
++static void agdcSetCount(unsigned n){__atomic_store_n(&gAgdcNFB,n,__ATOMIC_RELEASE);}
+ enum { kAgdcFBMapBytes = 3 + kAgdcMaxFB * 25 + 52 + 1 };
+ static_assert(kAgdcMaxFB >= 1 && kAgdcMaxFB <= 8, "IOPresentment's map holds 8 (kext 0x31b3), and kAgdcFBMapBytes assumes one digit for n and each slot index");
+ static char   gAgdcFBMap[kAgdcFBMapBytes] = "never scanned";
+@@ -141,7 +146,7 @@ OSDefineMetaClassAndStructors(NVDADeviceControl, AppleGraphicsDeviceControl)
+ 
+ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in, unsigned long inSize, unsigned long *out, unsigned long *outSize)
+ {
+-    IOService *slot[kAgdcMaxFB]; unsigned nh = gAgdcNFB;
++    IOService *slot[kAgdcMaxFB]; unsigned nh = agdcCount();
+     if (nh == 0 || nh > kAgdcMaxFB) { slot[0] = fb; nh = 1; } else for (unsigned i = 0; i < nh; i++) slot[i] = gAgdcFB[i];
+     uint32_t t[kAgdcMaxFB][NVK5_TIMING_WORDS]; struct nvk5_head h[kAgdcMaxFB];
+     for (unsigned i = 0; i < nh; i++) {
+@@ -149,6 +154,14 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
+         OSObject *o = slot[i] ? slot[i]->copyProperty("NVRMTiming") : NULL; OSData *d = OSDynamicCast(OSData, o);
+         if (d) { have = true; tBytes = d->getLength(); bzero(t[i], sizeof t[i]); if (tBytes == sizeof t[i]) memcpy(t[i], d->getBytesNoCopy(), sizeof t[i]); }
+         OSSafeReleaseNULL(o);
++#ifdef NMX_XEGFX
++        // The independently published Dell HDMI framebuffer only supports this
++        // exact native timing. Never invent timing for other framebuffers.
++        if(!have && i==1 && slot[i] && slot[i]->metaCast("XeGfxIntelHDMIFramebuffer") &&
++           slot[i]->getProperty("XeFBDellHDMINative")==kOSBooleanTrue){
++            memcpy(t[i],DellAGDC::timing,sizeof t[i]);tBytes=sizeof t[i];have=true;
++        }
++#endif
+         h[i].t = have ? t[i] : NULL; h[i].tBytes = tBytes;
+     }
+     int why = 0; int32_t idx = -1;
+@@ -180,11 +193,11 @@ static void nvdaAgdcRescanForReply(IOService *pci)
+     uint64_t per = 0; nanoseconds_to_absolutetime(1000000000ull, &per);
+     if (last && now - last < per) return;
+     last = now;
+-    const unsigned before = gAgdcNFB;
++    const unsigned before = agdcCount();
+     nvdaAgdcScan(pci);
+     OSAddAtomic64(1, &gAgdcRescans);
+-    if (gAgdcNFB != before)
+-        FBLOG("AGDC: 0x980 rescan -> %u framebuffer slot(s) (was %u)", gAgdcNFB, before);
++    if (agdcCount() != before)
++        FBLOG("AGDC: 0x980 rescan -> %u framebuffer slot(s) (was %u)", agdcCount(), before);
+ }
+ 
+ #ifdef NMX_XEGFX
+@@ -246,7 +259,7 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned
+         if (!out || !outSize || *outSize != sizeof(NVAGDCGPUCapability)) return kIOReturnBadArgument;
+         nvdaAgdcRescanForReply(fPci);   // a framebuffer that started after boot has to be in this reply
+         NVAGDCGPUCapability *c = (NVAGDCGPUCapability *)out; bzero(c, sizeof *c);
+-        unsigned n = gAgdcNFB;
++        unsigned n = agdcCount();
+         if (n == 0 || n > kAgdcMaxFB) {
+             c->portMask = 1ull << 1;
+             c->countA = c->countB = c->countC = c->countD = 1;
+@@ -280,7 +293,7 @@ static int gAgdcState = 0; static NVDADeviceControl *gAgdc = nullptr; static thr
+ static IOService *gAgdcFBRef = nullptr;
+ static void nvdaAgdcDropTable(void)
+ {
+-    unsigned n = gAgdcNFB; gAgdcNFB = 0;
++    unsigned n = agdcCount(); agdcSetCount(0);
+     __asm__ __volatile__("" ::: "memory");
+     for (unsigned i = 0; i < kAgdcMaxFB; i++) { IOService *f = gAgdcFB[i]; gAgdcFB[i] = nullptr; if (f) f->release(); }
+     if (n) snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "released (the last table had %u slot(s))", n);
+@@ -303,8 +316,64 @@ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
+ 
+ static int gAgdcScanLogged = 0;
+ #define SCANLOG(fmt, ...) do { if (gAgdcScanLogged < 8) { gAgdcScanLogged++; FBLOG("AGDC scan: " fmt " [%d/8]", ##__VA_ARGS__, gAgdcScanLogged); } } while (0)
++#ifdef NMX_XEGFX
++// Dell 5510 HDMI V16 AGDC two-head map: the existing primary fallback is slot
++// zero, the explicitly bound external scanout is slot one. Both are retained
++// and pinned for this boot. Publish each slot before increasing the count;
++// never discard a live table just because a repeated query requests a rescan.
++static bool nvdaAgdcScanXe(IOService *pci){
++    IOService *primary=gAgdcFBRef;
++    if(!pci||!primary||!primary->metaCast(AGDC_FB_CLASS))return false;
++    IOService *p=primary->getProvider();unsigned hops=0;
++    while(p&&!p->metaCast("IOPCIDevice")&&hops++<8)p=p->getProvider();
++    if(p!=pci)return false;
++    if(!agdcCount()) {
++        primary->retain();
++        if(!OSCompareAndSwapPtr(nullptr,primary,(void *volatile *)&gAgdcFB[0]))primary->release();
++        unsigned expect=0;
++        __atomic_compare_exchange_n(&gAgdcNFB,&expect,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++    if(gAgdcFB[0]!=primary)return false;
++    if(agdcCount()>=2)return true;
++    OSDictionary *m=IOService::serviceMatching("XeGfxIntelHDMIFramebuffer");
++    OSIterator *it=m?IOService::getMatchingServices(m):nullptr;OSSafeReleaseNULL(m);
++    IOService *candidate=nullptr;unsigned seen=0;bool duplicate=false;
++    if(it){
++        OSObject *obj;
++        while(seen++<16&&(obj=it->getNextObject())){
++            auto *fb=OSDynamicCast(IOService,obj);if(!fb)continue;
++            IOService *nub=fb->getProvider();
++            auto *idx=OSDynamicCast(OSNumber,fb->getProperty("IOAccelIndex"));
++            if(!DellAGDC::externalSlot(fb->metaCast("XeGfxIntelHDMIFramebuffer")!=nullptr,
++               fb->getProperty("XeFBDellHDMINative")==kOSBooleanTrue,
++               nub&&nub->getProvider()==pci,fb->getProperty("IOAccelTypes")!=nullptr,
++               idx?idx->unsigned32BitValue():~0u,fb!=primary))continue;
++            if(candidate){duplicate=true;break;}
++            fb->retain();candidate=fb;
++        }
++        it->release();
++    }
++    if(candidate&&!duplicate){
++        // A publication scan can race a 0x980 query. Only the first retain wins.
++        if(OSCompareAndSwapPtr(nullptr,candidate,(void *volatile *)&gAgdcFB[1])){
++            agdcSetCount(2);
++            FBLOG("Dell 5510 HDMI V16 AGDC two-head map: primary %#llx, HDMI %#llx",
++                (unsigned long long)primary->getRegistryEntryID(),(unsigned long long)candidate->getRegistryEntryID());
++        }else candidate->release();
++    }else if(candidate)candidate->release();
++    if(agdcCount()==2)
++        snprintf(gAgdcFBMap,sizeof gAgdcFBMap,"n=2 [0]id %#llx [1]id %#llx",
++            (unsigned long long)primary->getRegistryEntryID(),(unsigned long long)gAgdcFB[1]->getRegistryEntryID());
++    else
++        snprintf(gAgdcFBMap,sizeof gAgdcFBMap,"n=1 [0]id %#llx",(unsigned long long)primary->getRegistryEntryID());
++    return true;
++}
++#endif
+ static void nvdaAgdcScan(IOService *pci)
+ {
++#ifdef NMX_XEGFX
++    if(nvdaAgdcScanXe(pci))return;
++#endif
+     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
+     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
+     OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS);
+@@ -332,7 +401,7 @@ static void nvdaAgdcScan(IOService *pci)
+         tab[i]->release(); tab[i] = nullptr;
+     }
+     for (unsigned i = 0; i < n; i++) gAgdcFB[i] = tab[i];
+-    gAgdcNFB = n;
++    agdcSetCount(n);
+     int w = snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=%u", n);
+     for (unsigned i = 0; i < n && w > 0 && (unsigned)w < sizeof gAgdcFBMap; i++)
+         w += snprintf(gAgdcFBMap + w, sizeof gAgdcFBMap - (size_t)w, " [%u]id %#llx", i, (unsigned long long)gAgdcFB[i]->getRegistryEntryID());
+@@ -360,13 +429,24 @@ static void nvdaAgdcWorkBody(void)
+         if (!d->attach(pci)) { gAgdcState = -4; FBLOG("AGDC: attach(%s) failed", pci->getName()); d->release(); nvdaAgdcDropFB(); return; }
+         if (!d->start(pci)) { gAgdcState = -5; FBLOG("AGDC: AppleGraphicsDeviceControl::start failed (vendor calls so far %lld)", gAgdcCmds); d->detach(pci); d->release(); nvdaAgdcDropFB(); return; }
+         gAgdc = d; gAgdcState = 1;
+-        FBLOG("AGDC: UP on %s — %u framebuffer slot(s), maxFramebuffers %d; vendor calls %lld, refused %lld (last %#x)", pci->getName(), gAgdcNFB, gAgdcMaxFBOut, gAgdcCmds, gAgdcUnsupported, gAgdcLastRefused);
++        FBLOG("AGDC: UP on %s — %u framebuffer slot(s), maxFramebuffers %d; vendor calls %lld, refused %lld (last %#x)", pci->getName(), agdcCount(), gAgdcMaxFBOut, gAgdcCmds, gAgdcUnsupported, gAgdcLastRefused);
+     } else if (gAgdcWant == 0 && gAgdc) {
+         NVDADeviceControl *d = gAgdc; gAgdc = nullptr;
+         bool ok = d->terminate(kIOServiceRequired | kIOServiceSynchronous); d->release(); nvdaAgdcDropFB(); gAgdcState = 2;
+         FBLOG("AGDC: terminate -> %d (a reboot is the certain way back; this is the polite one)", ok);
+     }
+ }
++#ifdef NMX_XEGFX
++static int xegfx_agdc_dell_scan_sysctl SYSCTL_HANDLER_ARGS{
++    int v=(int)agdcCount();
++    int err=sysctl_handle_int(oidp,&v,0,req);
++    if(err||!req->newptr)return err;
++    if(v!=1||gAgdcState!=1||!gAgdc||!gAgdc->fPci)return EINVAL;
++    return nvdaAgdcScanXe(gAgdc->fPci)&&agdcCount()==2?0:ENXIO;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_agdc_dell_scan, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,xegfx_agdc_dell_scan_sysctl,"I","Dell HDMI V16 explicitly refresh validated framebuffer map");
++#endif
+ static int nvrmfb_agdc_sysctl SYSCTL_HANDLER_ARGS
+ {
+     int v = gAgdcState; int err = sysctl_handle_int(oidp, &v, 0, req);
+@@ -417,6 +497,7 @@ static void nvdaAgdcRemoveSysctl(void)
+     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_k5_caps_mask); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_k5_last_refused_idx);
+     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_client_ack); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_client_set);
+ #ifdef NMX_XEGFX
++    sysctl_unregister_oid(&sysctl__debug_xegfx_agdc_dell_scan);
+     sysctl_unregister_oid(&sysctl__debug_xegfx_agdc_bgra);
+     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_fbcapex); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_asked);
+     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_served);
+@@ -434,6 +515,7 @@ static void nvdaAgdcInstallSysctl(void)
+     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_caps_mask); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_last_refused_idx);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_client_ack); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_client_set);
+ #ifdef NMX_XEGFX
++    sysctl_register_oid(&sysctl__debug_xegfx_agdc_dell_scan);
+     sysctl_register_oid(&sysctl__debug_xegfx_agdc_bgra);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbcapex); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_asked);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_served);
+diff --git a/kexts/XeGfxAGDC/xedell_agdc.h b/kexts/XeGfxAGDC/xedell_agdc.h
+new file mode 100644
+index 0000000..4c45b85
+--- /dev/null
++++ b/kexts/XeGfxAGDC/xedell_agdc.h
+@@ -0,0 +1,12 @@
++#pragma once
++#include "nvrm-agdc-k5.h"
++namespace DellAGDC {
++constexpr bool externalSlot(bool classMatch,bool marker,bool sameGPU,bool bound,unsigned accelIndex,bool distinct) {
++    return classMatch&&marker&&sameGPU&&bound&&accelIndex==1&&distinct;
++}
++// Exact CTA VIC16 timing used by XeGfxIntelHDMIFramebuffer V15 and XeMirror.
++// Only the identified, fixed-mode native HDMI class may use this record.
++static constexpr uint32_t timing[NVK5_TIMING_WORDS]={
++    NVK5_TIMING_TAG,148500000,1920,2008,2052,2200,1080,1084,1089,1125,60000,1,1
++};
++}

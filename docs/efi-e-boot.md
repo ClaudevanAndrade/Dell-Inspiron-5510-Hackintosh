@@ -1,3 +1,5 @@
+[English version](../en/docs/efi-and-boot.md) | [Índice](../README.md)
+
 # EFI e perfis de boot
 
 ## Organização atual

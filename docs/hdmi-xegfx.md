@@ -1,3 +1,5 @@
+[English version](../en/docs/hdmi-xegfx.md) | [Índice](../README.md)
+
 # XeGfx Intel Drivers — HDMI do Dell 5510
 
 **Checkpoint validado em hardware: 23/12/2026, V16-AGDC + V15-Handoff + V14-DeliveryTrace.** Base XeGfx 0.1.6, commit upstream `4fdb44ff7dc65bc4749e7ed1acc0b71b35009c06`. O primeiro resultado é HDMI 1920×1080 @ 60 Hz como desktop estendido real, sem aceleração NVIDIA. O objetivo é evoluir isso para uso normal, incluindo inicialização, hotplug, áudio, resoluções e retomada.
@@ -82,3 +84,7 @@ A sequência manual validada envolve XeGfx TESTE, EDID probe, clock probe, desat
 4. **Áudio HDMI nativo:** portar as evidências V5.3 WhateverXe para ELD, presença, codec Intel 8086:2812, AppleHDA/virtualização do caminho de áudio; preservar ALC236 e DMIC.
 5. USB-C DisplayPort, cursor/apresentação em todas as telas, suspensão, estabilidade e compatibilidade com MX450/NVOffload.
 6. Avaliar portar as alterações para upstream XeGfx 0.2.x após preservar o checkpoint atual. Não confundir tags ou releases recentes com a versão efetivamente instalada.
+
+## Patches publicados
+
+[Conjunto V16 reproduzível, base e licenças](../patches/xegfx-0.1.6-dell5510-v16/).

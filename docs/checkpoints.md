@@ -1,3 +1,5 @@
+[English version](../en/docs/checkpoints.md) | [Índice](../README.md)
+
 # Checkpoints e verificações
 
 Este registro contém identificadores de **binários de software**, não identificadores únicos da máquina. Os arquivos originais permanecem no ambiente de desenvolvimento; este repositório não redistribui os pacotes.

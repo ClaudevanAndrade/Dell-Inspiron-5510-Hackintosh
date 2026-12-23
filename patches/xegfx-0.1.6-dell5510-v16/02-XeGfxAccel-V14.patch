@@ -1,0 +1,381 @@
+diff --git a/kexts/XeGfxAccel/accel/nvrm-accel.cpp b/kexts/XeGfxAccel/accel/nvrm-accel.cpp
+index c996203..0ce9501 100644
+--- a/kexts/XeGfxAccel/accel/nvrm-accel.cpp
++++ b/kexts/XeGfxAccel/accel/nvrm-accel.cpp
+@@ -52,6 +52,7 @@ static bool xeaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
+ #define ALOGV(fmt, ...) do { if (xeaccel_verbose()) ALOG(fmt, ##__VA_ARGS__); } while (0)
+ #include <libkern/c++/OSSymbol.h>
+ #include "nvrm_vram_abi.h"
++#include "xefb_hdmi_bind.h"
+ #include <IOKit/IODeviceMemory.h>
+ #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
+ #include "nvaccel_stubs.h"
+@@ -551,6 +552,7 @@ public:
+     bool                fTempLogged = false;
+     IONotifier *fFBNote = nullptr;
+     IONotifier *fIntelNote = nullptr;
++    IONotifier *fHdmiNote = nullptr;
+     IONotifier *fBootNote = nullptr;   // NMX_XEGFX: Apple's boot framebuffer on the iGPU
+     static NVAccel *gAccel;
+     IOService *fFB = nullptr;
+@@ -568,11 +570,18 @@ public:
+ #ifdef NMX_XEGFX
+         // the Intel panel is head 4 here, the slot the NVIDIA build gives another GPU's panel (the copy path); a boot
+         // framebuffer on any other device is not ours
+-        if (me->fPCI && newService->getProvider() != me->fPCI) {
+-            ALOG("%s is on another device -- not ours", newService->getName());
+-            return true;
++        if (newService->metaCast("XeGfxIntelHDMIFramebuffer")) {
++            IOService *nub = newService->getProvider();
++            if (!me->fPCI || !nub || nub->getProvider()!=me->fPCI ||
++                newService->getProperty("XeFBDellHDMINative")!=kOSBooleanTrue) return true;
++            idx = 3; // HDMI, never replaces primary head 4.
++        } else {
++            if (me->fPCI && newService->getProvider() != me->fPCI) {
++                ALOG("%s is on another device -- not ours", newService->getName());
++                return true;
++            }
++            idx = 4;
+         }
+-        idx = 4;
+ #endif
+         const char *what = "kept";
+         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
+@@ -759,9 +768,9 @@ public:
+         }
+         return false;
+     }
+-    unsigned registerPendingLocked(const char *why) {
++    unsigned registerPendingLocked(const char *why, bool hdmiOnly=false) {
+         unsigned added = 0;
+-        for (unsigned i = 0; i < kNvMaxFB; i++) {
++        for (unsigned i = hdmiOnly?3u:0u; i < (hdmiOnly?4u:kNvMaxFB); i++) {
+             IOService *fb = fFBs[i];
+             if (!fb) {
+                 // The Intel panel (index 4, NMIntelFB) does not wait for NVIDIA heads that never publish: a machine with one
+@@ -893,7 +902,7 @@ public:
+ #ifdef NMX_XEGFX
+         // Apple's boot framebuffer on our iGPU does not speak the VRAM ABI: describe its scan-out from its own aperture
+         // and current mode, a CPU mapping only, so frames take the copy path (NMIntelFB at boot left the panel on text)
+-        if (ret != kIOReturnSuccess)
++        if (ret != kIOReturnSuccess && fb==fFB)
+             if (IOFramebuffer *ifb = OSDynamicCast(IOFramebuffer, fb)) ret = describeBootFramebuffer(ifb, r);
+ #endif
+         return ret;
+@@ -1031,6 +1040,31 @@ public:
+         triggerLocked((int)(intptr_t)how);
+         return kIOReturnSuccess;
+     }
++#ifdef NMX_XEGFX
++    static IOReturn hdmiBindGated(OSObject *o,void *,void *,void *,void *) {
++        auto *a=gAccel;
++        auto *fb=OSDynamicCast(IOService,o);
++        if(!a||!fb||fb!=a->fFBs[3]||!a->fRegLock||!a->fDM||!gNvAccelArmed||
++           !gNvScanout||!(gNvHeadsPiped&(1u<<4)))return kIOReturnNotReady;
++        NVRMVramRequest q{};q.version=NVRM_VRAM_ABI_VERSION;
++        if(a->askFramebufferForScanout(&q,fb)!=kIOReturnSuccess||
++           !a->fBootDescOK||!DellHDMI::valid(q,a->fBootDesc))
++            return kIOReturnBadArgument;
++        IOLockLock(a->fRegLock);
++        if(!(gNvHeadsPiped&(1u<<3)))a->registerPendingLocked("Dell HDMI bind",true);
++        const bool ok=(gNvHeadsPiped&(1u<<3))!=0;
++        IOLockUnlock(a->fRegLock);
++        // Do not broadcast a mode change across both controllers while holding B's gate.
++        return ok?kIOReturnSuccess:kIOReturnNotReady;
++    }
++    static IOReturn bindHdmi() {
++        auto *a=gAccel;
++        if(!a||!a->fFBs[3])return kIOReturnNotReady;
++        IOService *fb=a->fFBs[3];IOWorkLoop *wl=fb->getWorkLoop();
++        if(!wl)return kIOReturnNotReady;
++        return wl->runAction(&NVAccel::hdmiBindGated,fb);
++    }
++#endif
+     static void triggerFromSysctl(int how) {
+         if (!gAccel) { ALOG("sysctl debug.xeaccelfb=%d but no NVAccel is running", how); return; }
+ #ifdef NMX_XEGFX
+@@ -1173,6 +1207,10 @@ public:
+                 fBootNote = addMatchingNotification(gIOFirstPublishNotification, bm, &NVAccel::fbPublished, this, nullptr, 0);
+                 bm->release();
+             }
++            if (OSDictionary *hm=serviceMatching("XeGfxIntelHDMIFramebuffer")) {
++                fHdmiNote=addMatchingNotification(gIOFirstPublishNotification,hm,&NVAccel::fbPublished,this,nullptr,0);
++                hm->release();
++            }
+             OSDictionary *fbm = nullptr;
+ #elif defined(NMX_ACCEL)
+             // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
+@@ -1290,6 +1328,45 @@ public:
+ OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
+ NVAccel *NVAccel::gAccel = nullptr;
+ 
++// Dell 5510 HDMI V14 delivery trace (read only; no display state writes).
++#ifdef NMX_XEGFX
++static SInt64 gHdmiTrace_init;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_init, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_init, "Dell HDMI V14 head 3 init calls");
++static SInt64 gHdmiTrace_init_ok;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_init_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_init_ok, "Dell HDMI V14 head 3 init_ok calls");
++static SInt64 gHdmiTrace_validate;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_validate, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_validate, "Dell HDMI V14 head 3 validate calls");
++static SInt64 gHdmiTrace_submit;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_submit, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_submit, "Dell HDMI V14 head 3 submit calls");
++static SInt64 gHdmiTrace_submit_ok;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_submit_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_submit_ok, "Dell HDMI V14 head 3 submit_ok calls");
++static SInt64 gHdmiTrace_perform;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_perform, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_perform, "Dell HDMI V14 head 3 perform calls");
++static SInt64 gHdmiTrace_surface;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_surface, "Dell HDMI V14 head 3 surface calls");
++static SInt64 gHdmiTrace_resource;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_resource, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_resource, "Dell HDMI V14 head 3 resource calls");
++static SInt64 gHdmiTrace_empty;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_empty, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_empty, "Dell HDMI V14 head 3 empty calls");
++static SInt64 gHdmiTrace_gpu_wait;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_gpu_wait, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_gpu_wait, "Dell HDMI V14 head 3 gpu_wait calls");
++static SInt64 gHdmiTrace_copy_skip;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_copy_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_copy_skip, "Dell HDMI V14 head 3 copy_skip calls");
++static SInt64 gHdmiTrace_fail;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_fail, "Dell HDMI V14 head 3 fail calls");
++static SInt64 gHdmiTrace_complete;
++SYSCTL_QUAD(_debug, OID_AUTO, xeaccel_hdmi_complete, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdmiTrace_complete, "Dell HDMI V14 head 3 complete calls");
++
++static bool dellHdmiTracePipe(const void *pipe) {
++    unsigned head=0;
++    auto *a=NVAccel::gAccel;
++    return a && a->pipeFramebuffer(pipe,&head) && head==3;
++}
++#define DELL_HDMI_NOTE(condition,key) do { if(condition) OSIncrementAtomic64(&gHdmiTrace_##key); } while(0)
++#else
++#define DELL_HDMI_NOTE(condition,key) do {} while(0)
++#endif
++
+ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res)
+ {
+ #ifdef NMX_XEGFX
+@@ -1311,6 +1388,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
+         return nullptr;
+     }
+ 
++    DELL_HDMI_NOTE(head==3,init);
+     struct NVRMVramRequest r;
+     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
+     r.version = NVRM_VRAM_ABI_VERSION;
+@@ -1348,6 +1426,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
+          "phys 0x%llx %u x %u pitch %u (%llu bytes)",
+          head, index, res, m, (unsigned long long)r.phys, r.width, r.height, r.pitch,
+          (unsigned long long)r.actualSize);
++    DELL_HDMI_NOTE(head==3,init_ok);
+     return (IOAccelMemory *)m;
+ }
+ 
+@@ -1616,6 +1695,7 @@ extern SInt64 gCntPipeInit, gCntPipeValidate, gCntPipeComplete, gCntPipePerform;
+ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
+ {
+     NVPIPE_CNT(gCntPipeValidate);
++    DELL_HDMI_NOTE(dellHdmiTracePipe(this),validate);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -1702,7 +1782,9 @@ static unsigned nvXePanelWait(unsigned int id)
+ }
+ IOReturn NVDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *txn)
+ {
++    DELL_HDMI_NOTE(dellHdmiTracePipe(this),submit);
+     const IOReturn r = IOAccelDisplayPipe::submitTransaction(txn);
++    DELL_HDMI_NOTE(r==kIOReturnSuccess && dellHdmiTracePipe(this),submit_ok);
+     IOSurface *s = txn ? txn->getPlaneIOSurface(0, 0) : nullptr;
+     if (s) nvXePanelQueued(this, txn, s->getSurfaceID());
+     return r;
+@@ -1712,6 +1794,7 @@ static bool nvXeSwapBusy(const void *pipe);
+ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
+ {
+     NVPIPE_CNT(gCntPipeComplete);
++    DELL_HDMI_NOTE(dellHdmiTracePipe(this),complete);
+ #ifdef NMX_XEGFX
+     if (nvXeSwapBusy(this)) return false;   // its worker signals the pipe when the copy is on the panel
+ #endif
+@@ -2444,6 +2527,7 @@ static bool nvXeSwapStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOS
+     return true;
+ }
+ #endif
++#define DELL_HDMI_FAIL(rc,...) do { DELL_HDMI_NOTE(head==3,fail); NVIOP_FAIL(rc,__VA_ARGS__); } while(0)
+ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+ {
+     NVPIPE_CNT(gCntPipePerform);
+@@ -2457,13 +2541,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     unsigned head = 0;
+     IOService *fb = a ? a->pipeFramebuffer(this, &head) : nullptr;
+     if (!fb) NVIOP_FAIL(kIOReturnNotAttached, "no accelerator, or pipe %p drives a framebuffer that is none of ours", this);
++    DELL_HDMI_NOTE(head==3,perform);
+ 
+ #ifdef NMX_XEGFX
+     if (head == 4) nvXeColour(fb, txn);
+ #endif
+     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
+     OSObject  *ro = txn->getPlaneResource(0, 0);
+-    if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
++    DELL_HDMI_NOTE(head==3 && s,surface);
++    DELL_HDMI_NOTE(head==3 && ro,resource);
++    if (!s && !ro) { DELL_HDMI_NOTE(head==3,empty); OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+     // I-120: only plane 0 is copied to the panel; a transaction that also carries planes 1-2 (a video or other layer
+     // WindowServer hands to a hardware plane) would lose them. Counted, and the first ones described. The family keeps
+     // three planes (a 0x168-byte kalloc_type of 0x70-byte planes on 26.7.3) and its getters do not check the index.
+@@ -2480,7 +2567,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+ #ifdef NMX_XEGFX
+     if (head == 4 && !nvXeSwapIdle()) {
+         OSAddAtomic64(1, &gCntXeSwapStuck);
+-        NVIOP_FAIL(kIOReturnBusy, "the swap worker still holds the last frame");
++        DELL_HDMI_FAIL(kIOReturnBusy, "the swap worker still holds the last frame");
+     }
+     // the crop and cache-flush probes keep the copy on this thread
+     const bool worker = head == 4 && s && gXeSwapAsync && gIopVblSync && !gIopCapArm && !gIopClflush;
+@@ -2507,8 +2594,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         w     = *(const volatile unsigned short *)(rr + 0xb0);
+         h     = *(const volatile unsigned short *)(rr + 0xb2);
+         pitch = *(const volatile unsigned int   *)(rr + 0xb8);
+-        if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
+-        if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
++        if ((unsigned long long)pitch < 4ull * w) DELL_HDMI_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
++        if ((unsigned long long)h * pitch > vm->fBytes) DELL_HDMI_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
+         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
+     } else if (s && nvAccelIopFlip(fb, head, s, this)) {
+         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
+@@ -2522,38 +2609,39 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+             // a copied frame is read here, so its GPU work must be done first
+ #ifdef NMX_XEGFX
+             if (head == 4) { if (!nvXeSwapWaitGpu(s)) return kIOReturnSuccess; } else
++            if (head == 3) { if (!nvSurfWaitReady(s->getSurfaceID(),100)) { DELL_HDMI_NOTE(true,gpu_wait); return kIOReturnSuccess; } } else
+ #endif
+             nvSurfWaitReady(s->getSurfaceID());
+-            if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
++            if (!nvAccelSurfCopyReady(s, head)) { DELL_HDMI_NOTE(head==3,copy_skip); return kIOReturnSuccess; }
+         }
+         const unsigned fmt = s->getPixelFormat();
+-        if (fmt != 0x42475241u) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA", s->getSurfaceID(), fmt);
++        if (fmt != 0x42475241u) DELL_HDMI_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA", s->getSurfaceID(), fmt);
+         const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+-        if (!W || !H || P < 4 || W > 16384 || H > 16384 || P > 16384ull * 8) NVIOP_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
+-        if (P < 4 * W || (P & 3)) NVIOP_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under 4*W or not word-aligned", W, H, P);
++        if (!W || !H || P < 4 || W > 16384 || H > 16384 || P > 16384ull * 8) DELL_HDMI_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
++        if (P < 4 * W || (P & 3)) DELL_HDMI_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under 4*W or not word-aligned", W, H, P);
+         IOMemoryDescriptor *md = s->getMemoryDescriptor();
+-        if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
++        if (!md) DELL_HDMI_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
+         src = (const volatile unsigned int *)iopMapSurface(s->getSurfaceID(), md, H * P);
+-        if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
++        if (!src) DELL_HDMI_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
+         w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P;
+ #ifdef NMX_XEGFX
+         if (worker) {
+             if (nvXeSwapStart(this, fb, head, s, (const void *)src, w, h, pitch, turn.seq)) { turn.seq = 0; return kIOReturnSuccess; }
+             if (!nvXeSwapWaitGpu(s)) return kIOReturnSuccess;   // no worker: the copy below, as before
+-            if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
++            if (!nvAccelSurfCopyReady(s, head)) { DELL_HDMI_NOTE(head==3,copy_skip); return kIOReturnSuccess; }
+         }
+ #endif
+     } else {
+-        NVIOP_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
++        DELL_HDMI_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
+     }
+-    if (!w || !h || pitch < 4) NVIOP_FAIL(kIOReturnBadArgument, "source geometry %ux%u pitch %u", w, h, pitch);
++    if (!w || !h || pitch < 4) DELL_HDMI_FAIL(kIOReturnBadArgument, "source geometry %ux%u pitch %u", w, h, pitch);
+ 
+     struct NVRMVramRequest q;
+     for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
+     q.version = NVRM_VRAM_ABI_VERSION;
+     IOReturn ret = a->askFramebufferForScanout(&q, fb);
+-    if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+-    if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
++    if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) DELL_HDMI_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
++    if (w != q.width || h != q.height) DELL_HDMI_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
+ 
+     nvAccelIopHome(fb, head);
+ #ifdef NMX_XEGFX
+@@ -2563,7 +2651,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
+     volatile unsigned int *d = (volatile unsigned int *)q.kva;
+ #ifdef NMX_XEGFX
+-    if (head == 4 && gIopVblSync) {
++    if (head == 3) {
++        // Separate pinned system-memory scanout. Never fall back to the primary descriptor.
++        if (w!=1920||h!=1080||q.pitch!=7680||q.actualSize<8294400)
++            DELL_HDMI_FAIL(kIOReturnBadArgument,"Dell HDMI: unexpected scanout geometry");
++        if (src!=d) for (unsigned y=0;y<h;++y)
++            memcpy((void *)(d+(unsigned long)y*dpr),(const void *)(src+(unsigned long)y*spr),7680);
++        __asm__ volatile("sfence" ::: "memory");
++    } else if (head == 4 && gIopVblSync) {
+         nvXeIopCapture(d, dpr, w, h, 2);
+         OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, a->fPanelLines ? a->fPanelLines : h) ? &gCntIopVblHit : &gCntIopVblMiss);
+         nvXeIopCapture(d, dpr, w, h, 3);   // anything written into the panel during the vblank (a kernel cursor) shows here
+@@ -2613,6 +2708,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     return kIOReturnSuccess;
+ }
+ 
++#undef DELL_HDMI_FAIL
++
+ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
+ {
+     int v = gNvIop;
+@@ -2640,6 +2737,17 @@ SYSCTL_PROC(_debug, OID_AUTO, xeaccel_iop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
+             NULL, 0, nvacceliop_sysctl, "I",
+             "K3: 1 = publish IOAccelDisplayPipeCapabilities and perform display-pipe transactions, 0 = behave as the base class (default)");
+ 
++#ifdef NMX_XEGFX
++static int xegfx_hdmi_bind_sysctl SYSCTL_HANDLER_ARGS
++{
++    int v=(gNvHeadsPiped&(1u<<3))?1:0;
++    int e=sysctl_handle_int(oidp,&v,0,req);if(e||!req->newptr)return e;
++    if(v!=1)return EINVAL;
++    return NVAccel::bindHdmi()==kIOReturnSuccess?0:EIO;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xeaccel_hdmi_bind, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
++    nullptr,0,xegfx_hdmi_bind_sysctl,"I","Dell 5510 HDMI V10 bind external display pipe");
++#endif
+ static int xeaccelfb_sysctl SYSCTL_HANDLER_ARGS
+ {
+     int v = gNvAccelArmed;
+@@ -2957,6 +3065,22 @@ static void nvaccelInstallSysctl(void)
+ #endif
+     sysctl_register_oid(&sysctl__debug_xeaccel_heads_published); sysctl_register_oid(&sysctl__debug_xeaccel_heads_registered);
+     sysctl_register_oid(&sysctl__debug_xeaccel_heads_piped);
++#ifdef NMX_XEGFX
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_bind);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_init);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_init_ok);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_validate);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_submit);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_submit_ok);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_perform);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_surface);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_resource);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_empty);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_gpu_wait);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_copy_skip);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_fail);
++    sysctl_register_oid(&sysctl__debug_xeaccel_hdmi_complete);
++#endif
+     gSysctlInstalled = true;
+     ALOG("sysctl debug.xeaccelfb installed -- `sudo sysctl -w debug.xeaccelfb=1` registers the framebuffer");
+ #endif
+diff --git a/kexts/XeGfxAccel/accel/xefb_hdmi_bind.h b/kexts/XeGfxAccel/accel/xefb_hdmi_bind.h
+new file mode 100644
+index 0000000..7fd4eac
+--- /dev/null
++++ b/kexts/XeGfxAccel/accel/xefb_hdmi_bind.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <stdint.h>
++#include "../nvrm_vram_abi.h"
++namespace DellHDMI {
++constexpr unsigned externalHead=3, internalHead=4;
++constexpr uint64_t bytes=8294400;
++inline bool separate(uint64_t a,uint64_t an,uint64_t b,uint64_t bn){
++    if(!a||!b||!an||!bn||an>UINT64_MAX-a||bn>UINT64_MAX-b)return false;
++    return a+an<=b||b+bn<=a;
++}
++inline bool valid(const NVRMVramRequest &external,const NVRMVramRequest &internal) {
++    return external.version==NVRM_VRAM_ABI_VERSION&&external.width==1920&&external.height==1080&&
++        external.pitch==7680&&external.actualSize==bytes&&internal.actualSize>=bytes&&
++        separate(external.phys,external.actualSize,internal.phys,internal.actualSize)&&
++        separate((uintptr_t)external.kva,external.actualSize,(uintptr_t)internal.kva,internal.actualSize);
++}
++}

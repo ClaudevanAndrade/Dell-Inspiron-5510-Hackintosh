@@ -1,3 +1,5 @@
+[English version](../en/docs/peripherals.md) | [Índice](../README.md)
+
 # Rede, áudio, biometria e periféricos
 
 ## Wi-Fi Intel

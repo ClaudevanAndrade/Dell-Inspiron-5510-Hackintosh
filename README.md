@@ -1,3 +1,5 @@
+**Português** | [English](README.en.md)
+
 # Dell Inspiron 5510 — Hackintosh Intel Tiger Lake / Iris Xe / MX450
 
 Documentação técnica de um projeto de Hackintosh de uso real e desenvolvimento experimental, com OpenCore, macOS Tahoe, Intel Iris Xe (11ª geração) e NVIDIA GeForce MX450.
@@ -60,6 +62,10 @@ Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes 
 - [Wi-Fi, Bluetooth, áudio, microfone e biometria](docs/perifericos.md)
 - [Energia, estabilidade, metodologia e roadmap](docs/energia-e-roadmap.md)
 - [Checkpoints e verificações](docs/checkpoints.md)
+
+## Patches de código-fonte
+
+- [XeGfx 0.1.6 — patch set Dell 5510 V16](patches/xegfx-0.1.6-dell5510-v16/): três patches, base fixa, checksums, atribuições e licenças. Aplicação e replay verificados; sem binários ou EFI. A cadeia WhateverXe será publicada separadamente após auditoria de origem e reprodutibilidade.
 
 ## Segurança e distribuição
 
