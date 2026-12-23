@@ -1,5 +1,5 @@
 diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
-index a6d1eef..e285142 100644
+index a6d1eef..3007c82 100644
 --- a/kexts/XeGfxIntelFB/intelfb.cpp
 +++ b/kexts/XeGfxIntelFB/intelfb.cpp
 @@ -17,6 +17,14 @@
@@ -236,19 +236,34 @@ index a6d1eef..e285142 100644
          const bool down = ord < 2 && fPwrState == 2, up = ord == 2 && fPwrState < 2;
          if (down) scanoutHold(true, "display sleep");
          if (fSleepOn && fR) {
-@@ -1766,16 +1938,24 @@ private:
+@@ -1756,8 +1928,10 @@ private:
+         return l ? l : 1;
+     }
+     static bool physCopy(uint64_t pa, uint8_t *to, uint32_t n) {
+-        IODeviceMemory *m = IODeviceMemory::withRange(pa, n); if (!m) return false;
++        if (!pa || !n || pa > 0xfffffffffffffull || n > 0x10000000000000ull - pa) return false;
++        IOMemoryDescriptor *m = IOMemoryDescriptor::withPhysicalAddress(pa, n, kIODirectionIn); if (!m) return false;
+         IOMemoryMap *map = m->map(kIOMapReadOnly); m->release(); if (!map) return false;
++        if (!map->getVirtualAddress() || map->getLength() < n) { map->release(); return false; }
+         volatile const uint8_t *s = (volatile const uint8_t *)map->getVirtualAddress();
+         for (uint32_t i = 0; i < n; i++) to[i] = s[i];
+         map->release(); return true;
+@@ -1765,17 +1939,25 @@ private:
+     // the VBT in the firmware's OpRegion: at its raw VBT address when it gives one, else in mailbox 4 (intel_opregion_setup)
      int vbtMinBrightness(IOPCIDevice *pci) {
          const uint32_t asls = pci ? pci->configRead32(0xfc) : 0;
-         if (!asls || asls == ~0u || (asls & 0xfff)) return -1;
+-        if (!asls || asls == ~0u || (asls & 0xfff)) return -1;
 -        const uint32_t rs = 8192; int min = -1;
++        if (!asls || asls > 0xffffe000u || ((asls & 0xfff) && !fDellHdmiBoard)) return -1;
 +        const uint32_t rs = 8192; int min = -1; bool rawVbt = false;
          uint8_t *r = (uint8_t *)IOMalloc(rs); if (!r) return -1;
          if (physCopy(asls, r, rs) && !memcmp(r, "IntelGraphicsMem", 16)) {
              const uint32_t major = r[0x17], minor = r[0x16], n = xifbLe(r + 0x3c2, 4);
              uint64_t pa = (uint64_t)xifbLe(r + 0x3be, 4) << 32 | xifbLe(r + 0x3ba, 4);
              if (major >= 2 && (xifbLe(r + 0x58, 4) & 4) && pa && n >= 64 && n <= (1u << 20)) {
-                 if (major > 2 || minor >= 1) pa += asls;             // 2.0 gives a physical address, later ones an offset
+-                if (major > 2 || minor >= 1) pa += asls;             // 2.0 gives a physical address, later ones an offset
 -                if (uint8_t *v = (uint8_t *)IOMalloc(n)) { if (physCopy(pa, v, n)) min = xifbVbtMinBrightness(v, n); IOFree(v, n); }
++                if (major > 2 || minor >= 1) pa = (pa >= 8192 && pa <= UINT64_MAX-asls) ? pa + asls : 0;             // 2.0 gives a physical address, later ones an offset
 +                if (uint8_t *v = (uint8_t *)IOMalloc(n)) {
 +                    if (physCopy(pa, v, n)) {
 +                        min = xifbVbtMinBrightness(v, n);
@@ -263,7 +278,7 @@ index a6d1eef..e285142 100644
          }
          IOFree(r, rs);
          return min;
-@@ -1823,6 +2003,7 @@ public:
+@@ -1823,6 +2005,7 @@ public:
          return kIOReturnSuccess;
      }
      IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override {
@@ -271,7 +286,7 @@ index a6d1eef..e285142 100644
          uint32_t m;
          if (!modesOn()) return IONDRVFramebuffer::setDisplayMode(id, depth);
          return modeOf(id, &m) ? modeSet(m) : kIOReturnUnsupportedMode;
-@@ -1986,6 +2167,8 @@ public:
+@@ -1986,6 +2169,8 @@ public:
          XIFBLOG("scanout flip: back to the GOP surface %08x for %s, %s after %d ms", surf, why, i < 50 ? "live" : "NOT live", i);
      }
      IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
@@ -280,7 +295,7 @@ index a6d1eef..e285142 100644
          if (fBlPeriod && attr == XIFB_ATTR_BKSV) return kIOReturnSuccess;   // "commit": the PWM already holds the level
          if (attr == kIOWindowServerActiveAttribute) {                       // state in bits 3:0: 4 sleep, 5 hibernate
              const uint32_t st = (uint32_t)value & 0xf;
-@@ -2073,7 +2256,11 @@ public:
+@@ -2073,7 +2258,11 @@ public:
      }
      bool start(IOService *provider) override {
          xifbGuardCount();
@@ -293,7 +308,7 @@ index a6d1eef..e285142 100644
          // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
          if (!provider->getProperty("model")) {
              IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-@@ -2131,6 +2318,10 @@ public:
+@@ -2131,6 +2320,10 @@ public:
          }
          fCurWanted = curAlloc(); curArm();
          blSetup(OSDynamicCast(IOPCIDevice, provider));
@@ -304,7 +319,7 @@ index a6d1eef..e285142 100644
          modeSetup();
          if (fR) { wmSetup(); hidpiSetup(); }
          // XeGfxAGDC announces the pipe's colour stages where this says so: displays 12 and 13, whose tables colourWrite()
-@@ -2141,6 +2332,17 @@ public:
+@@ -2141,6 +2334,17 @@ public:
          if (!fVblLock) fVblLock = IOLockAlloc();
          return IONDRVFramebuffer::start(provider);
      }
@@ -322,7 +337,16 @@ index a6d1eef..e285142 100644
      bool hasDDCConnect(IOIndex ci) override { return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
      IOReturn getDDCBlock(IOIndex ci, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *len) override {
          if (!fEdidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
-@@ -2311,6 +2513,416 @@ int XeGfxIntelFramebuffer::regCtl(struct sysctl_oid *oidp, void *arg1, int arg2,
+@@ -2303,7 +2507,7 @@ int XeGfxIntelFramebuffer::regCtl(struct sysctl_oid *oidp, void *arg1, int arg2,
+ {
+     if (req->newptr) {
+         int a = 0; const int e = SYSCTL_IN(req, &a, sizeof a); if (e) return e;
+-        if (a < 0 || a >= 0x200000 || (a & 3)) return EINVAL;
++        if (a < 0 || a >= 0x200000 || (a & 3) || a == 0xc5108 || a == 0xc510c) return EINVAL;
+         gRegPeek = (uint32_t)a;
+     }
+     int v = gFb ? (int)gFb->rd(gRegPeek) : -1;
+@@ -2311,6 +2515,416 @@ int XeGfxIntelFramebuffer::regCtl(struct sysctl_oid *oidp, void *arg1, int arg2,
  }
  SYSCTL_PROC(_debug, OID_AUTO, xefb_reg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, XeGfxIntelFramebuffer::regCtl, "I",
              "read one display register: write its offset, read the value");
@@ -739,7 +763,7 @@ index a6d1eef..e285142 100644
  int XeGfxIntelFramebuffer::sleepInfoCtl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
      const size_t n = 4096; char *b = (char *)IOMalloc(n); if (!b) return ENOMEM;
-@@ -2326,9 +2938,17 @@ void XeGfxIntelFramebuffer::powerStart()
+@@ -2326,9 +2940,17 @@ void XeGfxIntelFramebuffer::powerStart()
      fBlankCall = thread_call_allocate(&XeGfxIntelFramebuffer::blankEnd, this);
      fPanelCall = thread_call_allocate(&XeGfxIntelFramebuffer::panelTest, this);
      fDownCall = thread_call_allocate(&XeGfxIntelFramebuffer::downWait, this);

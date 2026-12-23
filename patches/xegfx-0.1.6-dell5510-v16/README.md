@@ -30,7 +30,9 @@ done
 git diff --check
 ~~~
 
-The three component trees were compared against the locally reconstructed V16 source using a fresh replay of these patches. All three applied cleanly and matched the reference source. V14 and V15 source guards passed after replay. The documented Mac hardware results come from the individual builds, not a new binary compiled from this exported patch set. Recompile and verify before installation; follow upstream build instructions and matching dependencies/SDK. No installer or EFI is supplied.
+The three patches apply cleanly to the pinned upstream commit. On 2026-12-23, comparison with the hardware-tested V15 source identified a reconstruction omission: the original R3 physical OpRegion mapping and R4 GMBUS debug-read guard were missing. Both fixes have been restored in patch 01; a fresh source replay passed. Full comparison with the hardware-built tree is still pending.
+
+Em 23/12/2026, a comparação com a fonte V15 testada identificou uma omissão na reconstrução: as correções R3 do mapeamento físico do OpRegion e R4 de proteção da leitura de depuração do GMBUS. Ambas foram restauradas no patch 01 e a reaplicação limpa foi verificada. A comparação integral com a fonte compilada no Dell ainda está pendente. The documented Mac hardware results come from the individual builds, not a new binary compiled from this exported patch set. Recompile and verify before installation; follow upstream build instructions and matching dependencies/SDK. No installer or EFI is supplied.
 
 Hardware-validated result / Resultado validado: Samsung extended desktop at 1920×1080 60 Hz; AGDC maxFramebuffers=2; 253 successful head 3 presentations, zero presentation failures in the recorded test. Automatic driver boot integration, dynamic modes, full hotplug, HDMI audio and dual-GPU compatibility remain pending.
 
