@@ -1,0 +1,60 @@
+# Rede, áudio, biometria e periféricos
+
+## Wi-Fi Intel
+
+O dispositivo Intel CNVi, 8086:A0F0, utiliza o ecossistema itlwm/AirportItlwm. Após dificuldades com autenticação 802.1X em certos builds anteriores, foi utilizado **ForbiddenItlwm**, fork que permitiu conectar e reconectar em redes domésticas e corporativas.
+
+- Em novembro de 2026, a versão 0.7.0-alpha.4 validou WPA2-Enterprise PEAP/MSCHAPv2 (EAP-Success, RADIUS Access-Accept, DHCP e conectividade após reconexão).
+- A referência do checkpoint de dezembro passou a **ForbiddenItlwm 0.7.0-beta.3**. Testes no ambiente corporativo foram bem-sucedidos. Não publicar credenciais, SSIDs, domínios de autenticação, certificados corporativos ou IPs.
+- itlwm/AirportItlwm anteriores são referências para comparação; não habilitar drivers concorrentes simultaneamente. Conferir qual kext a EFI real utiliza antes de atualizar.
+- O argumento regional histórico `itlwm_cc=BR` foi preservado na comparação de perfis; precisão do funcionamento/compatibilidade de versões deve ser reavaliada em cada atualização.
+
+Referências: [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm), [itlwm](https://github.com/OpenIntelWireless/itlwm).
+
+## Bluetooth Intel
+
+| Componente | Última referência registrada |
+|---|---|
+| IntelBluetoothFirmware.kext | 2.5.1 |
+| BlueToolFixup.kext | 2.7.2 |
+| BTLEAdvFixup.kext | 0.9.12 |
+
+Bluetooth e estéreo validados com fones Samsung e Sony. Uso simultâneo de áudio Bluetooth de saída e microfone digital interno validado. Microfone dos próprios fones, AirDrop, Handoff/Continuity e retorno da suspensão devem receber testes específicos. O binário Bluetooth 2.5.1 foi identificado; sua origem exata ainda requer confronto com o manifesto da EFI.
+
+Referências: [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware), [BlueToolFixup / BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM), [ForbiddenItlwm / BTLEAdvFixup](https://github.com/retropineaple/ForbiddenItlwm).
+
+## Áudio: três caminhos independentes
+
+| Caminho | Hardware | Software / estado |
+|---|---|---|
+| Analógico | Realtek 10EC:0236 ALC236 | AppleALC 1.9.8 e SimpleHDA 1.0.1 no inventário, layout 69 |
+| Microfones internos | Intel SST 8086:A0C8, 2 DMICs | TGLDmic 0.5.0 + HAL 0.5.0, firmware SOF |
+| Digital HDMI | Intel HDA display codec 8086:2812 | WhateverXe V5.3 validado; XeGfx V16 vídeo apenas |
+
+Os microfones estão ligados ao DSP Intel SST e não ao caminho analógico Realtek. AppleALC sozinho não resolveu a captura DMIC. TGLDmic disponibilizou a entrada estéreo a 48 kHz, ganho registrado +8 dB, validada em QuickTime, Safari e chamadas de voz. Inicialização do DSP sob demanda e desligamento após captura foram investigados e validados no contexto do projeto de energia.
+
+O IntelSSTDMIC foi considerado como alternativa, mas não selecionou automaticamente um perfil funcional comprovado no Dell nestes ensaios. A decisão de referência é manter TGLDmic com HAL até existir captura comparativa validada. Não confundir alterações upstream recentes com software instalado.
+
+No XeGfx já foi provada a leitura do EDID com capacidades de áudio e construção do ELD, mas ainda falta a saída para o Core Audio. Não classificar áudio HDMI como funcional nesse perfil.
+
+Referências: [AppleALC](https://github.com/acidanthera/AppleALC), [SimpleHDA](https://github.com/laobamac/SimpleHDA), [TGLDmic](https://github.com/labrouss/TGLDmic), [Sound Open Firmware](https://github.com/thesofproject/sof).
+
+## Impressão digital Goodix
+
+- Sensor Goodix USB **27C6:639C**, firmware 01010266 registrado, arquitetura **Match-on-Chip**.
+- O aplicativo próprio **Goodix 1.0.0** implementa comunicação com o sensor, cadastramento e reconhecimento de impressões digitais, validados no equipamento.
+- A comparação ocorre no leitor; isso não transforma o dispositivo em Touch ID. Não oferecer a mesma garantia criptográfica do Secure Enclave da Apple.
+- Desbloqueio nativo do macOS, LocalAuthentication, FileVault preboot, Apple Pay e autorização sistêmica não estão validados. Integração futura deve respeitar as interfaces legítimas de segurança e exigir revisão especializada. Não armazenar a senha do usuário em scripts, copiar credenciais ou divulgar templates digitais.
+- Documentação pública não inclui amostras de digitais, dumps de memória do leitor, credenciais ou logs biométricos.
+
+Referências de investigação: [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint), [LocalAuthentication](https://developer.apple.com/documentation/localauthentication), [Dell XPS13Plus IrisXe Tahoe (referência comunitária)](https://github.com/JulioNectar/Hackintosh-XPS13Plus-IrisXe-Tahoe). Modelos de sensor diferentes não são intercambiáveis automaticamente.
+
+## USB, teclado, tela e outros
+
+- USBMap personalizado no inventário da EFI; validação de cada porta/dispositivo fica como checklist.
+- USB-C: MTP com telefone e áudio USB com fone AKG Samsung confirmados no XeGfx em 22/12. Essa confirmação é do transporte USB, não do DisplayPort.
+- USB-C/DP: funcionou em experiência anterior com WhateverXe; no XeGfx isolado não houve vídeo.
+- Teclado interno e controle de brilho testados; BrightnessKeys e SSDT-PNLF são componentes relevantes.
+- Touchpad usa a cadeia VoodooI2C/VoodooPS2 conforme inventário histórico; validar gestos, estados de energia e mapa atual.
+- Webcam, leitor de cartões, Thunderbolt, docks e Continuity: testes específicos ainda deverão ser consolidados.
+- Suspensão/retorno deve ser validada separadamente, depois da estabilização gráfica.
