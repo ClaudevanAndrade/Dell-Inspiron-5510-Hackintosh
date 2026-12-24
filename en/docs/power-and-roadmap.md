@@ -46,13 +46,13 @@ WhateverXe freezes and panics involving RCS, fences, scheduler recovery and Wind
 
 The first three captures have different background workloads/configurations and do not isolate the cause. A/B/A used 25 two-second samples per phase, showing lower package power during flip (~30% relative to the average of the two copy phases) while HDMI/audio remained active with zero fallback. Temperature has inertia; this is not a controlled runtime, wall-power or universal savings measurement. B remains copied. PSR, DC5/DC6/DC9 and restoration after unplug are not validated; `debug.xefb_power=0` stays in the test profile.
 
-V44D 15 minutes and V44E 60 minutes passed with zero fallback and safe handback. V44F automated admission after boot; final result pending. Screensaver and unlock tested; actual sleep remains disabled.
+V44D 15 minutes and V44E 60 minutes passed with zero fallback and safe handback. V44F confirmed an automatic 60-minute session (28,404 flips); V44G validated six renewals and autonomous expiry (3,519 flips). V44H confirmed the first automatic boot and maintains A zero-copy in normal use when admitted; supervisor overhead and extended stability have not yet been quantified. Screensaver and unlock tested; actual sleep remains disabled.
 
 ## Updated roadmap
 
 | Priority | Task | Completion criterion |
 |---|---|---|
-| 1 | Continuous zero-copy | V44F safe expiry; then opt-in continuous policy, handback, revocation, recovery and transitions |
+| 1 | Continuous zero-copy | V44H: first automatic boot validated; observe extended use, revocation and transition recovery |
 | 2 | HDMI power/scanout | Reduce B surface copies, repeated A/B/A; validate PSR/DC and restoration without interfering with primary panel |
 | 3 | HDMI compatibility | More sinks, multi-extension EDID, color/range, HDMI 2.0, resolutions/refresh, audio as advertised and latency |
 | 4 | Upstream integration | Follow [#11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11) and [#12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12); await next beta |

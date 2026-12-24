@@ -88,11 +88,13 @@ A sequência manual validada envolve XeGfx TESTE, EDID probe, clock probe, desat
 | V44C | Normalização condicionada do clock de B ocioso; estado normal não alterado, estado observado reparado com uma escrita. Troca de modo (202 flips) e desconexão (95 flips) cancelaram o ensaio com retorno seguro; reconexão e áudio retomados. |
 | V44D | 900 s: 20.617 flips, zero fallback, expiração e retorno seguros, imagem e som confirmados. |
 | **V44E** | **3.600 s: 36.379 flips, zero fallback, `failed=0`, `return=1` por expiração antes de limpeza manual, imagem e som confirmados.** |
-| V44F (em teste) | Serviço local opcional, sem alterações nas kexts/EFI; iniciou sozinho no boot, aguardou os dois guards, admitiu a sessão de 3.600 s às 14h06. Resultado final ainda pendente. Sem renovação ou nova tentativa no mesmo boot. |
+| V44F | Serviço local opcional, sem alterações nas kexts/EFI. Sessão automática de 3.600 s: 28.404 flips, zero fallback, expiração `return=1`, imagem/áudio preservados. |
+| V44G | Lease renovável de 90 s; seis renovações físicas a cada 20 s, 3.519 flips, zero fallback. Ao cessar o heartbeat, expiração autônoma e retorno seguro antes da limpeza do script. |
+| **V44H** | **Supervisor automático por boot, usando os mesmos binários V44G. Primeiro boot: 14 renovações, 491 flips, `armed=1 failed=0`, HDMI e áudio ativos. Uso prolongado ainda em observação.** |
 
 ### Estado e limites
 
-Perfil experimental inicia com `-xegfxnoflip`, `debug.xefb_power=0` e guardas de boot preservados. O zero-copy é admitido somente após prontidão, mantendo B isolado; transições de modo/conexão e expiração encerram o ensaio. HDMI nativo não precisa do serviço V44F para funcionar. HDMI e áudio foram confirmados em uso real, incluindo TVs Samsung, eDP + monitor Odyssey; matriz de formatos, taxas altas e capacidade de áudio multicanal não está completa. Suspensão real foi desativada intencionalmente; protetor de tela não é sleep/wake.
+Perfil experimental inicia com `-xegfxnoflip`, `debug.xefb_power=0` e guardas de boot preservados. O zero-copy é admitido somente após prontidão, mantendo B isolado; transições de modo/conexão e expiração encerram a sessão. V44H renova a autorização do kernel a cada 20 s, com expiração de 90 s se o supervisor parar; espera até cerca de cinco minutos pela prontidão no boot, sem rearme na mesma inicialização. HDMI nativo não depende desse serviço. A continua em flip direto apenas enquanto admitido; B conserva a cópia independente. HDMI e áudio foram confirmados em uso real, incluindo TVs Samsung, eDP + monitor Odyssey; matriz de formatos, taxas altas e capacidade de áudio multicanal não está completa. Suspensão real foi desativada intencionalmente; protetor de tela não é sleep/wake.
 
 Teste A/B/A V44C (25 amostras de 2 s por etapa): cópia 3,80 W, flip 2,52 W, retorno à cópia 3,36 W de potência estimada do pacote. São medidas de uma sequência, não prova de economia de bateria nem benchmark isolado de toda a GPU. Ver [energia e roadmap](energia-e-roadmap.md).
 

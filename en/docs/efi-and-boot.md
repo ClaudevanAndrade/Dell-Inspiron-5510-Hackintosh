@@ -16,7 +16,7 @@ The experimental config is a copy of the reference config with WhateverXe and co
 
 Initial test-specific arguments (December 22): -xegfxteste xegfxboot=1 xegfxdual=0 -nvoff nvfb=0 nvaccel=0 -v. Earlier WhateverXe/NVIDIA acceleration arguments were removed only from the experimental copy. These are not a complete configuration or instructions to copy another computer's security settings.
 
-On December 23, only the experimental profile gained `-xegfxnoflip` to start in copy mode. V44E validates gated flip admission after the guards clear. V44F is an optional local one-attempt-per-boot wrapper; no EFI change and not required for native HDMI. Expiry/handback validated in V44E, automatic boot trial V44F remains in testing.
+On December 23, only the experimental profile gained `-xegfxnoflip` to start in copy mode. V44E validates gated flip admission after the guards clear. V44F validated automatic expiry/handback and was disabled before the update. V44H is an optional local supervisor using V44G binaries, one attempt per boot, admission after both guards clear and a 20 s heartbeat with a 90 s lease. First automatic boot confirmed. No EFI change, not required for native HDMI; no same-boot rearm after a transition or failure.
 
 Installed XeGfx components reside in /Library/Extensions, GPU userspace bundles in /Library/GPUBundles, and loading partly depends on /Library/KernelCollections/AuxiliaryKernelExtensions.kc. EFI alone does not capture the whole working macOS configuration. Auxiliary collection installation was dry-run tested before replacement, preserving other bundle IDs (including com.apple.nke.rvi). Backup the replaced kexts and collection.
 

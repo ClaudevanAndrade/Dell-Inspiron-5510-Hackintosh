@@ -46,13 +46,13 @@ Episódios de freeze e panics com WhateverXe (RCS, fences, recuperação do sche
 
 As três primeiras coletas têm cargas de fundo e configurações diferentes; não isolam a causa da redução. A sequência A/B/A usou 25 amostras de dois segundos por fase e mostrou potência menor na fase flip (aprox. 30% comparada à média das duas fases cópia), com HDMI/áudio ativos e zero fallback. Temperatura tem inércia; não é uma medida controlada de autonomia, tomada ou economia universal. B continua copiado. PSR, DC5/DC6/DC9 e restauração após unplug não foram validados; `debug.xefb_power=0` permanece no perfil de teste.
 
-V44D 15 min e V44E 60 min foram validados sem fallback e com retorno seguro. V44F automatizou admissão após boot; conclusão ainda pendente. Protetor de tela e desbloqueio testados; suspensão completa segue desativada.
+V44D 15 min e V44E 60 min foram validados sem fallback e com retorno seguro. V44F confirmou 60 min automatizados (28.404 flips); V44G validou seis renovações e expiração autônoma (3.519 flips). V44H comprovou o primeiro boot automático e mantém zero-copy A durante uso normal quando admitido; o consumo adicional do supervisor e a estabilidade prolongada ainda não foram quantificados. Protetor de tela e desbloqueio testados; suspensão completa segue desativada.
 
 ## Roadmap atualizado
 
 | Prioridade | Tarefa | Critério |
 |---|---|---|
-| 1 | Zero-copy contínuo | V44F encerrar com segurança; depois política contínua opt-in, handback, revogação, recuperação e transições |
+| 1 | Zero-copy contínuo | V44H: primeiro boot automático validado; observar uso prolongado, revogação e recuperação nas transições |
 | 2 | Energia/scanout HDMI | Reduzir cópias da superfície B, métricas A/B/A repetíveis; validar PSR/DC e restauração sem interferir no painel |
 | 3 | Compatibilidade HDMI | Mais sinks, EDID multi-extensão, cor/range, HDMI 2.0, resolução/Hz, áudio conforme capacidades e latência |
 | 4 | Integração upstream | Seguir as etapas de [#11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11) e [#12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12); esperar próxima beta |

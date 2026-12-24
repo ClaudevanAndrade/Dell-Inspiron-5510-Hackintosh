@@ -44,7 +44,7 @@ sysctl debug.xeaccel_hdmi_validate debug.xeaccel_hdmi_perform debug.xeaccel_hdmi
 
 Os sysctls específicos exigem as builds correspondentes. Não enviar a saída bruta integral para um repositório público sem sanitização. A V16 no ensaio final apresentou stage 7, dois framebuffers AGDC, Samsung 1080p60 estendida, 253 quadros entregues ao head 3 e zero falhas.
 
-## Checkpoints de 23–24/12 — V43 a V44E
+## Checkpoints de 23–24/12 — V43 a V44H
 
 Base histórica V43: `4fdb44ff7dc65bc4749e7ed1acc0b71b35009c06`. Base do port beta.1: `8e1199654c066591b98cd0ad8136d62ab754f164`. Identificadores de software, não da máquina:
 
@@ -56,10 +56,11 @@ Base histórica V43: `4fdb44ff7dc65bc4749e7ed1acc0b71b35009c06`. Base do port be
 | XeGfxIntelFB V44C | 33CA83DB-EEEC-3155-8C9B-AAE84B3DD63B | 4cf3a0bebe1c418fcf1bd3bd42298175d047ab95bc7a81415835c87d0df2323e |
 | XeGfxIntelFB V44D | 1A4D8ACB-D3EF-3466-AB37-413DC6543612 | 48b2a170a0a964501bbc1a67f03de0d18c4f6c8aff1b0462213a6f62a785057f |
 | XeGfxIntelFB V44E | 18555C5E-58BA-332F-A198-BD71CEF0695A | 4566752110c385054d6b5f610feb8a34785e82ad5d08e202fbf2897a814c8aa9 |
-| XeGfxAccel V44B–E | 504998A3-7549-3C0F-A2C3-0D2A08AD59A5 | c3bc15ad4a3aee71713d02dc7f71092927b10ea5ef0736fe7ddd9bd1c44c168c |
+| XeGfxIntelFB V44G (também V44H) | C4236A00-A7B1-3597-BB04-BB430095E7D5 | 2881b4a7213ec5c1f0d093fd5104c498e646960f5379a412de8aa3b04b24e341 |
+| XeGfxAccel V44B–H | 504998A3-7549-3C0F-A2C3-0D2A08AD59A5 | c3bc15ad4a3aee71713d02dc7f71092927b10ea5ef0736fe7ddd9bd1c44c168c |
 | XeGfxAGDC beta port | EE0F14B3-AEBD-34F9-9B16-10F4E477A961 | d0835c71d4ea0ae72ec82da232a05d04e51b11f29d5baecdf9dfc083018f861f |
 
-V44E conserva core, Accel e AGDC acima; V44F usa os mesmos binários. Checkpoints privados incluem AuxKC, kexts, hashes, patch e coleta. V44E validou 3.600 s, 36.379 flips, fallback=0, retorno=1, áudio e imagem ativos. V44F iniciou automaticamente, ainda aguardando expiração.
+V44E conserva core, Accel e AGDC acima; V44F usa os mesmos binários. Checkpoints privados incluem AuxKC, kexts, hashes, patch e coleta. V44E validou 3.600 s, 36.379 flips, fallback=0, retorno=1, áudio e imagem ativos. V44F validou 28.404 flips em 3.600 s com expiração segura, sem fallback. V44G preserva core/Accel/AGDC e valida seis renovações, 3.519 flips, zero fallback, expiração `return=1`. V44H usa os mesmos binários V44G; primeiro boot comprovou 14 renovações e 491 flips, com áudio e vídeo ativos. Checkpoints V44F e V44G preservados localmente.
 
 ### Diagnóstico somente leitura nas builds V44x
 

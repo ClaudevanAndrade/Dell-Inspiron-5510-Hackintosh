@@ -28,7 +28,7 @@ Technical documentation for a real-world Hackintosh and experimental development
 ## Two graphics paths
 
 - **Reference profile: WhateverXe 0.9.0 Custom Dell V5.4**, Graphics 0.4.6, NullMoth + NVOffload hybrid NVIDIA platform. Physical HDMI video and audio were validated in the V5.3 line and preserved in V5.4. Intel driver stability issues remain under investigation.
-- **Experimental profile: XeGfx 0.2.2-beta.1 + Dell HDMI V44E**, isolating Iris Xe with NVIDIA acceleration disabled. Native extended HDMI, audio, cold boot, hotplug and mode changes have been demonstrated. Internal-panel zero-copy validated for 60 minutes (36,379 flips, zero fallback); V44F started the trial automatically at boot, with completion still pending. This is not an official release.
+- **Experimental profile: XeGfx 0.2.2-beta.1 + Dell HDMI V44G / V44H**, isolating Iris Xe with NVIDIA acceleration disabled. Native extended HDMI, audio, cold boot, hotplug and mode changes have been demonstrated. Internal-panel zero-copy validated in 60-minute sessions (36,379 and 28,404 flips, zero fallback), renewable lease with safe expiry in V44G, and automatic continuous admission at boot in V44H. First boot confirmed; extended runtime and external HDMI zero-copy remain pending. This is not an official release.
 
 The two profiles are not interchangeable. The reference and test EFIs use different boot arguments and GPU policies; XeGfx kexts also reside in the macOS auxiliary kernel collection.
 
@@ -40,7 +40,7 @@ The two profiles are not interchangeable. The reference and test EFIs use differ
 | Internal display / brightness | Working | Working; keyboard brightness responds |
 | Intel acceleration | Working with stability caveats | Metal 4 advertised; compute 16/16 correct; stage 7 |
 | MX450 / hybrid rendering | Validated via NullMoth and NVOffload | Disabled for isolation; integration pending |
-| HDMI video | Working on multiple displays | **V43–V44E: extended desktop, EDID modes and mode switching** |
+| HDMI video | Working on multiple displays | **V43–V44H: extended desktop, EDID modes and mode switching** |
 | HDMI audio | V5.3 playback and reconnect validated | Audible native HDMI audio; reconnect and mode-change rearm validated |
 | HDMI hotplug / boot | Validated in reference profile | Boot with cable, first post-boot connection and hotplug across tested displays |
 | USB-C DisplayPort video | Previously worked with WhateverXe | V1C: AUX/DPCD validated; video still pending |
@@ -58,7 +58,7 @@ The two profiles are not interchangeable. The reference and test EFIs use differ
 
 - [EFI, OpenCore, boot profiles and backups](en/docs/efi-and-boot.md)
 - [Hybrid graphics: WhateverXe, NullMoth and NVOffload](en/docs/whateverxe-nvidia.md)
-- [HDMI and XeGfx: development V1–V44F](en/docs/hdmi-xegfx.md)
+- [HDMI and XeGfx: development V1–V44H](en/docs/hdmi-xegfx.md)
 - [Wi-Fi, Bluetooth, audio, microphone and fingerprint](en/docs/peripherals.md)
 - [Power, stability, methodology and roadmap](en/docs/power-and-roadmap.md)
 - [Checkpoints and verification](en/docs/checkpoints.md)
