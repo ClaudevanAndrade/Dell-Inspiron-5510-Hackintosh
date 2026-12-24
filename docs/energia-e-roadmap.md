@@ -23,7 +23,7 @@ Power Gating de mídia, RC6/RPS e desligamento do DSP Intel SST após captura fo
 
 A suspensão total foi desativada deliberadamente durante a fase de investigação devido a episódios de tela preta; não declarar Sleep/Wake completo como funcional. Há registros históricos de ajustes de `pmset`, protetor de tela e brilho por ociosidade, aplicados no sistema, não necessariamente na EFI. Antes de mudar, coletar `pmset -g custom` e confirmar política atual. Não impor ajustes de energia de outra instalação.
 
-Episódios de freeze e panics com WhateverXe (RCS, fences, recuperação do scheduler e WindowServer watchdog) motivaram os patches Fence Trace, Reset Poll, Completion Cache e RecoveryFallback. A V5.4 não resolveu todos os travamentos. A V16 XeGfx obteve vídeo HDMI, mas ainda não foi submetida à mesma duração de testes. Asphalt congelou no perfil inicial XeGfx; MSAA 4x do OrcaSlicer apresentou defeito de renderização, contornado ao desativar MSAA.
+Episódios de freeze e panics com WhateverXe (RCS, fences, recuperação do scheduler e WindowServer watchdog) motivaram os patches Fence Trace, Reset Poll, Completion Cache e RecoveryFallback. A V5.4 não resolveu todos os travamentos. A V16 XeGfx obteve vídeo HDMI; os testes mais longos da V44D/E estão descritos abaixo. Asphalt congelou no perfil inicial XeGfx; MSAA 4x do OrcaSlicer apresentou defeito de renderização, contornado ao desativar MSAA.
 
 ## Estratégia de desenvolvimento
 
@@ -33,19 +33,34 @@ Episódios de freeze e panics com WhateverXe (RCS, fences, recuperação do sche
 - Usar evidência real: captura e imagem física, EDID/ELD, contadores por head, compute, áudio reproduzido e registro de hotplug.
 - Guardar scripts, source patches, UUIDs de binários, hashes e resultados em repositório apropriado do componente; aqui manter documentação e links. Não redistribuir binários nem configurações de terceiros sem revisão de licença.
 
-## Roadmap
+## Medições XeGfx — 24/12/2026
 
-| Prioridade | Tarefa | Critério de conclusão |
+| Perfil e contexto | Potência média estimada do pacote | Temperatura observada |
+|---|---:|---:|
+| XeGfx 0.1.6 local, HDMI ativo, amostra curta | 15,57 W | 86–92 °C |
+| WhateverXe 0.9.0, sem HDMI, amostra curta após estabilização | 3,80 W | 52–54 °C |
+| XeGfx port beta.1, HDMI/áudio ativos, amostra curta | 3,75 W | 57 °C |
+| V44C cópia (A) | 3,80 W | 62,4 °C |
+| V44C flip direto A (B) | 2,52 W | 58,2 °C |
+| V44C retorno à cópia (A) | 3,36 W | 58,1 °C |
+
+As três primeiras coletas têm cargas de fundo e configurações diferentes; não isolam a causa da redução. A sequência A/B/A usou 25 amostras de dois segundos por fase e mostrou potência menor na fase flip (aprox. 30% comparada à média das duas fases cópia), com HDMI/áudio ativos e zero fallback. Temperatura tem inércia; não é uma medida controlada de autonomia, tomada ou economia universal. B continua copiado. PSR, DC5/DC6/DC9 e restauração após unplug não foram validados; `debug.xefb_power=0` permanece no perfil de teste.
+
+V44D 15 min e V44E 60 min foram validados sem fallback e com retorno seguro. V44F automatizou admissão após boot; conclusão ainda pendente. Protetor de tela e desbloqueio testados; suspensão completa segue desativada.
+
+## Roadmap atualizado
+
+| Prioridade | Tarefa | Critério |
 |---|---|---|
-| 1 | Boot HDMI nativo XeGfx | Monitor pré-conectado funciona sem script auxiliar ou reinício do WindowServer |
-| 2 | Hotplug e modos de vídeo | Conectar/desconectar repetidamente; EDID real; selecionar modo preferencial 1360×768/alternativo 1080p e Hz suportados |
-| 3 | Áudio digital HDMI | Saída aparece no macOS, reprodução audível em telas compatíveis, reconexão; áudio interno preservado |
-| 4 | USB-C DisplayPort | Segundo monitor via DP Alt Mode, resolução e áudio conforme capacidade |
-| 5 | Cursor e estabilidade multi-display | Renderização correta, cursor e janelas, vídeo, sem congelamento; teste prolongado |
-| 6 | MX450/NVOffload no XeGfx | Computação em ambas GPUs e renderização offload com apresentação pela Iris |
-| 7 | Energia e suspensão | Auditoria comparativa em XeGfx, retomada do painel/HDMI/rede/áudio |
-| 8 | Biometria | Serviço seguro para aplicativos compatíveis, sem simular Touch ID ou expor credenciais |
-| 9 | Compatibilidade residual | Webcam, leitor SD, Thunderbolt/docks, AirDrop/Continuity e áudio bidirecional Bluetooth |
-| 10 | Publicação de EFI genérica | Inventário completo, sanitização de identificadores e validação de OpenCore, licenças e reprodutibilidade |
+| 1 | Zero-copy contínuo | V44F encerrar com segurança; depois política contínua opt-in, handback, revogação, recuperação e transições |
+| 2 | Energia/scanout HDMI | Reduzir cópias da superfície B, métricas A/B/A repetíveis; validar PSR/DC e restauração sem interferir no painel |
+| 3 | Compatibilidade HDMI | Mais sinks, EDID multi-extensão, cor/range, HDMI 2.0, resolução/Hz, áudio conforme capacidades e latência |
+| 4 | Integração upstream | Seguir as etapas de [#11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11) e [#12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12); esperar próxima beta |
+| 5 | USB-C DisplayPort | Partir de AUX/DPCD V1C, EDID via AUX, link training, vídeo e reconexão; retomada quando houver monitor de teste |
+| 6 | Wi-Fi/Bluetooth | Atualizações em separado, com backup da EFI e revalidação de 802.1X, AWDL e Bluetooth |
+| 7 | Gráficos híbridos/estabilidade | Validar fluidez, mídia, MX450/NVOffload e ambas GPUs sem regressões; evitar duplicar trabalho upstream |
+| 8 | Energia/suspensão | Auditoria comparativa, sleep/wake e retomada das saídas quando for seguro testar |
+| 9 | Biometria e periféricos | Integração Goodix segura, webcam, SD, docks, Continuity |
+| 10 | EFI genérica | Inventário, sanitização, OpenCore validado e licenças/reprodutibilidade |
 
-Próximo laboratório: testar uma segunda TV Samsung de 32 polegadas, com leitura de EDID própria. Não presumir que os modos e capacidades sejam idênticos aos da TV anterior.
+Boot nativo, hotplug, imagem, áudio e troca de modo já demonstrados nos monitores testados, mas ainda não equivalem à compatibilidade universal.

@@ -2,7 +2,7 @@
 
 # XeGfx Intel Drivers — Dell 5510 HDMI
 
-**Hardware-validated checkpoint: December 23, 2026, V16-AGDC + V15-Handoff + V14-DeliveryTrace.** Based on XeGfx 0.1.6, upstream commit 4fdb44ff7dc65bc4749e7ed1acc0b71b35009c06. The first result is a real extended 1920×1080 @ 60 Hz desktop with NVIDIA acceleration disabled. The goal is practical use, including startup, hotplug, audio, mode selection and resume.
+**Historical hardware checkpoint: December 23, 2026, V16-AGDC + V15-Handoff + V14-DeliveryTrace.** Based on XeGfx 0.1.6, upstream commit 4fdb44ff7dc65bc4749e7ed1acc0b71b35009c06. The first result is a real extended 1920×1080 @ 60 Hz desktop with NVIDIA acceleration disabled. The goal is practical use, including startup, hotplug, audio, mode selection and resume.
 
 ## Initial Iris Xe tests on December 22
 
@@ -40,7 +40,7 @@ Each experimental version was built separately, verified and installed with back
 | **V16 AGDC** | **Two-display compositor map fixed. Real extended picture; 253 delivered frames, zero failures in the test.** |
 | V17 BootAssist | Temporary pre-login automation without kext replacement; safety guard aborted before activation. Not a final solution or V16 requirement |
 
-### Last presentation bottleneck
+### V16 presentation bottleneck
 
 The hardware was already sending TMDS; Samsung was enumerated as a separate screen, and screencapture -D 2 captured the full extended desktop. The physical framebuffer still showed the initial pattern or black.
 
@@ -63,7 +63,7 @@ debug.xeaccel_hdmi_gpu_wait: 0
 debug.xeaccel_hdmi_copy_skip: 0
 ~~~
 
-The physical image was confirmed by the operator. The internal panel remained primary, Metal 4 active, and Samsung online at 1080p60 with Mirror Off. The auxiliary submit_ok count remained zero despite successful perform/complete/iop_ok counters, so it must not be interpreted as a failure in isolation. Audio and longer-term use still require validation.
+The physical image was confirmed by the operator. The internal panel remained primary, Metal 4 active, and Samsung online at 1080p60 with Mirror Off. The auxiliary submit_ok count remained zero despite successful perform/complete/iop_ok counters, so it must not be interpreted as a failure in isolation. At that milestone, audio and longer-term use still required validation.
 
 ## Engineering and safety
 
@@ -76,7 +76,31 @@ The physical image was confirmed by the operator. The internal panel remained pr
 
 The validated manual sequence involves XeGfx TESTE, EDID/clock probes, temporarily disabling direct flips, preparing/publishing the framebuffer, accelerator bind, two-head AGDC map, controlled session handoff and physical resume. It can interrupt WindowServer and is not a production installer. Have a recovery profile and save work first.
 
-## Product backlog
+## Hardware update — December 23–24, 2026
+
+| Local milestone | Evidence and limitation |
+|---|---|
+| V18–V39 | Driver-integrated startup, EDID/CTA modes, hotplug, native audio and primary panel protection; initial first-plug failures remained. |
+| V41–V43 | Readiness wait, conditional link recovery and safe linear GOP snapshot with a valid zero address. V43 confirmed cold boot and hotplug with picture and audio on tested supported sinks, including Samsung and Odyssey; audio is not assumed on a monitor without audio capability. |
+| V43 port 0.2.2-beta.1 | Port to upstream commit `8e1199654c066591b98cd0ad8136d62ab754f164`, official beta.1 core/userspace and local FB/Accel; cold boot, post-boot connection, modes and audio confirmed; much lower observed thermal load. |
+| V44A | Read-only admission diagnostic: `ready=1 gates=7f writes=0`, separate A/B buffers. |
+| V44B | Manual primary A direct-flip trial: 340 flips in 15 s, zero fallback; safe GOP handback. B remains an independent copied surface. |
+| V44C | Guarded idle-B clock normalization; normal state unchanged, observed abnormal state repaired with one write. Mode change (202 flips) and unplug (95 flips) ended the trial with safe handback; reconnection and audio resumed. |
+| V44D | 900 s: 20,617 flips, zero fallback, safe expiry and handback, picture and sound confirmed. |
+| **V44E** | **3,600 s: 36,379 flips, zero fallback, `failed=0`, expiry `return=1` before manual cleanup, picture and audio confirmed.** |
+| V44F (testing) | Optional local startup service, no kext/EFI changes; started at boot, waited for both guards, admitted the 3,600 s session at 14:06 local time. Final result pending; no renewal or retry in the same boot. |
+
+### State and limitations
+
+The test profile starts with `-xegfxnoflip`, `debug.xefb_power=0` and boot guards preserved. Zero-copy is only admitted after readiness, keeping B isolated; mode/connection transitions and expiry revoke the trial. Native HDMI does not require the V44F service to function. HDMI picture and audio were verified in real use, including Samsung TVs and an eDP + Odyssey configuration. High refresh, broad format coverage and multichannel audio are not fully validated. Actual sleep is intentionally disabled; screensaver is not sleep/wake.
+
+V44C A/B/A test (25 two-second samples per phase): copy 3.80 W, flip 2.52 W, return to copy 3.36 W estimated package power. This is one sequence, not a battery-runtime claim or a fully isolated GPU benchmark. See [power and roadmap](power-and-roadmap.md).
+
+### Upstream contribution
+
+[Issue #11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11) and [PR #12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12): standalone EDID/modes, clock, infoframe and ELD helpers; six portable tests, multiple-CTA handling, RGB/QS policy and separation of the clock diagnostic. The maintainer confirmed the six tests and corrections; PR ready for review, not merged. Next parts: opt-in FB, Accel+AGDC, hotplug/audio with separate HDA companion; await next beta for hardware integration, preserve licenses and board-specific safeguards.
+
+## Historical V16 backlog (partly superseded by the progress above)
 
 1. **Native cold boot:** activate an already-connected HDMI display at startup without a LaunchDaemon, artificial wait or WindowServer restart. V17 failed; prefer driver integration. If installed, its temporary service can be disabled with sudo launchctl disable system/local.xegfx.hdmi-boot.
 2. **Hotplug:** detect connect/disconnect, update connection/WindowServer, clean up and reactivate across repeated cycles.

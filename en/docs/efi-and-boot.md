@@ -14,7 +14,9 @@ On December 22, 2026 the test configuration was prepared under Fedora while pres
 
 The experimental config is a copy of the reference config with WhateverXe and competing Intel drivers disabled, no IONDRVSupport block, and experimental GPU device ID 0xffff. The OpenCore picker remains visible and LauncherOption is disabled in the test copy.
 
-Test-specific arguments: -xegfxteste xegfxboot=1 xegfxdual=0 -nvoff nvfb=0 nvaccel=0 -v. Earlier WhateverXe/NVIDIA acceleration arguments were removed only from the experimental copy. These are not a complete configuration or instructions to copy another computer's security settings.
+Initial test-specific arguments (December 22): -xegfxteste xegfxboot=1 xegfxdual=0 -nvoff nvfb=0 nvaccel=0 -v. Earlier WhateverXe/NVIDIA acceleration arguments were removed only from the experimental copy. These are not a complete configuration or instructions to copy another computer's security settings.
+
+On December 23, only the experimental profile gained `-xegfxnoflip` to start in copy mode. V44E validates gated flip admission after the guards clear. V44F is an optional local one-attempt-per-boot wrapper; no EFI change and not required for native HDMI. Expiry/handback validated in V44E, automatic boot trial V44F remains in testing.
 
 Installed XeGfx components reside in /Library/Extensions, GPU userspace bundles in /Library/GPUBundles, and loading partly depends on /Library/KernelCollections/AuxiliaryKernelExtensions.kc. EFI alone does not capture the whole working macOS configuration. Auxiliary collection installation was dry-run tested before replacement, preserving other bundle IDs (including com.apple.nke.rvi). Backup the replaced kexts and collection.
 

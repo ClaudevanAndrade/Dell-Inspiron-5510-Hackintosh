@@ -4,7 +4,7 @@
 
 Documentação técnica de um projeto de Hackintosh de uso real e desenvolvimento experimental, com OpenCore, macOS Tahoe, Intel Iris Xe (11ª geração) e NVIDIA GeForce MX450.
 
-**Atualização do estado documentado: 23/12/2026.** Não é uma EFI genérica pronta para instalação. A documentação distingue resultados observados no equipamento, testes controlados de laboratório e funcionalidades ainda pendentes. macOS neste hardware não é uma configuração suportada oficialmente pela Apple.
+**Atualização do estado documentado: 24/12/2026.** Não é uma EFI genérica pronta para instalação. A documentação distingue resultados observados no equipamento, testes controlados de laboratório e funcionalidades ainda pendentes. macOS neste hardware não é uma configuração suportada oficialmente pela Apple.
 
 ## Hardware de referência
 
@@ -28,7 +28,7 @@ Documentação técnica de um projeto de Hackintosh de uso real e desenvolviment
 ## Dois caminhos gráficos, com funções diferentes
 
 - **Perfil de referência: WhateverXe 0.9.0 Custom Dell V5.4**, Graphics 0.4.6, plataforma NVIDIA híbrida NullMoth + NVOffload. HDMI físico com imagem e áudio validados na linhagem V5.3 e preservados na V5.4. Há instabilidades do driver Intel ainda em investigação.
-- **Perfil experimental: XeGfx 0.1.6 + Dell HDMI V16**, isolado para testar a Iris Xe sem aceleração NVIDIA. Metal 4 é anunciado e um teste computacional produziu resultados corretos; o HDMI nativo estendido a 1080p60 foi confirmado em hardware. Hotplug, áudio, seleção de resoluções e boot automático nativo ainda estão em desenvolvimento.
+- **Perfil experimental: XeGfx 0.2.2-beta.1 + Dell HDMI V44E**, isolado para testar a Iris Xe sem aceleração NVIDIA. HDMI nativo estendido, áudio, boot a frio, hotplug e troca de resolução já foram demonstrados. Zero-copy do painel interno validado por 60 minutos (36.379 flips, zero fallback); V44F iniciou o ensaio automaticamente no boot, com conclusão ainda pendente. Não é release oficial.
 
 Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes têm argumentos e políticas de GPU distintos; as kexts XeGfx residem na coleção auxiliar do macOS, não apenas na EFI.
 
@@ -40,17 +40,17 @@ Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes 
 | Tela interna / controle de brilho | Funcional | Funcional; teclado de brilho responde |
 | Aceleração Intel | Funcional com ressalvas de estabilidade | Metal 4 anunciado; compute 16/16 correto; estágio 7 |
 | MX450 / renderização híbrida | Validada com NullMoth e NVOffload | Desativada para os testes; integração pendente |
-| HDMI imagem | Funcional; múltiplos monitores/TVs testados | **V16: desktop estendido real 1920×1080@60 Hz** |
-| HDMI áudio | Funcional na V5.3, com reconexões validadas | ELD e presença de áudio investigados; saída Core Audio não funcional |
-| HDMI hotplug / boot | Validado no perfil de referência | EDID de dois monitores lido; reativação automática ainda pendente |
-| USB-C vídeo DisplayPort | Funcionou em teste anterior com WhateverXe | Não funcional no teste inicial |
+| HDMI imagem | Funcional; múltiplos monitores/TVs testados | **V43–V44E: desktop estendido, modos EDID e troca de resolução** |
+| HDMI áudio | Funcional na V5.3, com reconexões validadas | Áudio HDMI nativo audível, reconexão e rearme por modo validados |
+| HDMI hotplug / boot | Validado no perfil de referência | Boot com cabo e primeira conexão pós-boot, hotplug entre telas testadas |
+| USB-C vídeo DisplayPort | Funcionou em teste anterior com WhateverXe | V1C: AUX/DPCD validado; imagem ainda pendente |
 | USB-C dados / áudio USB | Dados MTP e fone USB-C testados no perfil XeGfx | Funcionam; independentes do DP Alt Mode |
 | Wi-Fi doméstico / 802.1X | Validado com ForbiddenItlwm | Configuração de rede preservada; revalidar por perfil |
 | Bluetooth estéreo | Validado com fones Bluetooth | Configuração preservada |
 | Microfone digital interno | Validado com TGLDmic + HAL | Configuração preservada |
 | Áudio analógico | Layout 69 / AppleALC + SimpleHDA | Caminho separado do HDMI, preservar |
 | Impressão digital | Aplicativo Goodix 1.0.0: cadastro e reconhecimento validados | Não é Touch ID nativo |
-| Energia CPU / iGPU | Auditoria de repouso e RC6/RPS concluída; limites residuais | Auditoria equivalente após troca de driver pendente |
+| Energia CPU / iGPU | Auditoria de repouso e RC6/RPS concluída; limites residuais | Port 0.2.2-beta.1 e zero-copy com menor consumo observado; PSR/DC e suspensão pendentes |
 | Suspensão completa / retorno | Não declarada estável; suspensão desativada por opção em períodos de testes | Pendente |
 | Webcam, leitor SD, Thunderbolt/docks, Continuity | Validação individual incompleta | Pendente de teste específico |
 
@@ -58,7 +58,7 @@ Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes 
 
 - [EFI, OpenCore, perfis de boot e backup](docs/efi-e-boot.md)
 - [Gráficos híbridos: WhateverXe, NullMoth e NVOffload](docs/graficos-whateverxe-nvidia.md)
-- [HDMI e XeGfx: desenvolvimento V1–V17](docs/hdmi-xegfx.md)
+- [HDMI e XeGfx: desenvolvimento V1–V44F](docs/hdmi-xegfx.md)
 - [Wi-Fi, Bluetooth, áudio, microfone e biometria](docs/perifericos.md)
 - [Energia, estabilidade, metodologia e roadmap](docs/energia-e-roadmap.md)
 - [Checkpoints e verificações](docs/checkpoints.md)
@@ -66,6 +66,8 @@ Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes 
 ## Patches de código-fonte
 
 - [XeGfx 0.1.6 — patch set Dell 5510 V16](patches/xegfx-0.1.6-dell5510-v16/): três patches, base fixa, checksums, atribuições e licenças. Aplicação e replay verificados; sem binários ou EFI. A cadeia WhateverXe será publicada separadamente após auditoria de origem e reprodutibilidade.
+
+- [Proposta HDMI upstream #11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11) e [PR #12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12): helpers e testes portáveis revisados pelo mantenedor; PR pronta para revisão, ainda não integrada. As demais alterações locais seguem experimentais.
 
 ## Segurança e distribuição
 

@@ -44,6 +44,36 @@ sysctl debug.xeaccel_hdmi_validate debug.xeaccel_hdmi_perform debug.xeaccel_hdmi
 
 Custom sysctls require corresponding builds. Never upload raw output to a public repository without sanitization. The final V16 test reached stage 7, two AGDC framebuffers, extended Samsung 1080p60, 253 HDMI frames and zero presentation failures.
 
+## December 23–24 checkpoints — V43 through V44E
+
+Historical V43 base: `4fdb44ff7dc65bc4749e7ed1acc0b71b35009c06`. Beta.1 port base: `8e1199654c066591b98cd0ad8136d62ab754f164`. Software identifiers, not machine identifiers:
+
+| Bundle | Mach-O UUID | Executable SHA-256 |
+|---|---|---|
+| XeGfxIntelFB V43 (0.1.6) | 0AFAC3EE-0FCB-3B05-9D70-9C73EA239305 | 6d4dfa8f63d9c073f7b1071d511b3a29b32e8dc61e1614e36dacb9b662cf681b |
+| XeGfx core beta.1 | 223E4235-3E1A-3C40-87BE-3769BFF21777 | — |
+| XeGfxIntelFB V43 port | 5F84749E-4F5B-30D3-8317-4C4253DCBF2A | 8e2909001beb1eee80bc0cc7d410e48f7ca54fc0eb0985b94ea27fea82e31324 |
+| XeGfxIntelFB V44C | 33CA83DB-EEEC-3155-8C9B-AAE84B3DD63B | 4cf3a0bebe1c418fcf1bd3bd42298175d047ab95bc7a81415835c87d0df2323e |
+| XeGfxIntelFB V44D | 1A4D8ACB-D3EF-3466-AB37-413DC6543612 | 48b2a170a0a964501bbc1a67f03de0d18c4f6c8aff1b0462213a6f62a785057f |
+| XeGfxIntelFB V44E | 18555C5E-58BA-332F-A198-BD71CEF0695A | 4566752110c385054d6b5f610feb8a34785e82ad5d08e202fbf2897a814c8aa9 |
+| XeGfxAccel V44B–E | 504998A3-7549-3C0F-A2C3-0D2A08AD59A5 | c3bc15ad4a3aee71713d02dc7f71092927b10ea5ef0736fe7ddd9bd1c44c168c |
+| XeGfxAGDC beta port | EE0F14B3-AEBD-34F9-9B16-10F4E477A961 | d0835c71d4ea0ae72ec82da232a05d04e51b11f29d5baecdf9dfc083018f861f |
+
+V44E preserves the core, Accel and AGDC above; V44F uses the same binaries. Private checkpoints include AuxKC, kexts, hashes, patch and captures. V44E validated 3,600 s, 36,379 flips, fallback=0, return=1, active audio/video. V44F started automatically, expiry still pending.
+
+### Read-only diagnosis on V44x builds
+
+~~~bash
+sysctl debug.xegfx_stage debug.xeaccel_iop_xe_flip debug.xefb_hdmi_native debug.xefb_hdmi_audio
+sysctl debug.xefb_hdmi_zerocopy_trial debug.xeaccel_iop_xe_flip_ok debug.xeaccel_iop_xe_flip_fallback
+~~~
+
+V44E proof includes `used=1 armed=0 failed=0 arms=36379`, `flipped=0 pending=0` and `stopped expiry return=1` before manual cleanup.
+
+## USB-C — DP V1C (separate research)
+
+Base 0.1.6; AUX/DPCD validated, DP revision 1.4, HBR 2.7 Gb/s per lane, up to four lanes, ownership and power restored. Video not validated. Separate private checkpoint; do not mix with HDMI beta.1.
+
 ## Maintenance
 
 - README shows recent functional status; subsystem docs keep history and limitations.

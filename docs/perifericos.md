@@ -7,7 +7,7 @@
 O dispositivo Intel CNVi, 8086:A0F0, utiliza o ecossistema itlwm/AirportItlwm. Após dificuldades com autenticação 802.1X em certos builds anteriores, foi utilizado **ForbiddenItlwm**, fork que permitiu conectar e reconectar em redes domésticas e corporativas.
 
 - Em novembro de 2026, a versão 0.7.0-alpha.4 validou WPA2-Enterprise PEAP/MSCHAPv2 (EAP-Success, RADIUS Access-Accept, DHCP e conectividade após reconexão).
-- A referência do checkpoint de dezembro passou a **ForbiddenItlwm 0.7.0-beta.3**. Testes no ambiente corporativo foram bem-sucedidos. Não publicar credenciais, SSIDs, domínios de autenticação, certificados corporativos ou IPs.
+- A referência histórica do checkpoint de dezembro passou a **ForbiddenItlwm 0.7.0-beta.3**; em 24/12 o binário carregado reportou 0.7.0, com AWDL build verificado. Atualização para uma versão posterior ainda não foi aplicada. Testes no ambiente corporativo foram bem-sucedidos. Não publicar credenciais, SSIDs, domínios de autenticação, certificados corporativos ou IPs.
 - itlwm/AirportItlwm anteriores são referências para comparação; não habilitar drivers concorrentes simultaneamente. Conferir qual kext a EFI real utiliza antes de atualizar.
 - O argumento regional histórico `itlwm_cc=BR` foi preservado na comparação de perfis; precisão do funcionamento/compatibilidade de versões deve ser reavaliada em cada atualização.
 
@@ -31,13 +31,13 @@ Referências: [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/Inte
 |---|---|---|
 | Analógico | Realtek 10EC:0236 ALC236 | AppleALC 1.9.8 e SimpleHDA 1.0.1 no inventário, layout 69 |
 | Microfones internos | Intel SST 8086:A0C8, 2 DMICs | TGLDmic 0.5.0 + HAL 0.5.0, firmware SOF |
-| Digital HDMI | Intel HDA display codec 8086:2812 | WhateverXe V5.3 validado; XeGfx V16 vídeo apenas |
+| Digital HDMI | Intel HDA display codec 8086:2812 | WhateverXe V5.3 e XeGfx V43–V44E: imagem e áudio nativos validados |
 
 Os microfones estão ligados ao DSP Intel SST e não ao caminho analógico Realtek. AppleALC sozinho não resolveu a captura DMIC. TGLDmic disponibilizou a entrada estéreo a 48 kHz, ganho registrado +8 dB, validada em QuickTime, Safari e chamadas de voz. Inicialização do DSP sob demanda e desligamento após captura foram investigados e validados no contexto do projeto de energia.
 
 O IntelSSTDMIC foi considerado como alternativa, mas não selecionou automaticamente um perfil funcional comprovado no Dell nestes ensaios. A decisão de referência é manter TGLDmic com HAL até existir captura comparativa validada. Não confundir alterações upstream recentes com software instalado.
 
-No XeGfx já foi provada a leitura do EDID com capacidades de áudio e construção do ELD, mas ainda falta a saída para o Core Audio. Não classificar áudio HDMI como funcional nesse perfil.
+No XeGfx V43–V44E, saída de áudio nativa audível confirmada em telas compatíveis, com rearme após troca de modo ou hotplug. Os formatos de áudio de maior capacidade e demais sinks ainda precisam de testes. A saída interna é um caminho separado.
 
 Referências: [AppleALC](https://github.com/acidanthera/AppleALC), [SimpleHDA](https://github.com/laobamac/SimpleHDA), [TGLDmic](https://github.com/labrouss/TGLDmic), [Sound Open Firmware](https://github.com/thesofproject/sof).
 
@@ -55,7 +55,7 @@ Referências de investigação: [libfprint](https://gitlab.freedesktop.org/libfp
 
 - USBMap personalizado no inventário da EFI; validação de cada porta/dispositivo fica como checklist.
 - USB-C: MTP com telefone e áudio USB com fone AKG Samsung confirmados no XeGfx em 22/12. Essa confirmação é do transporte USB, não do DisplayPort.
-- USB-C/DP: funcionou em experiência anterior com WhateverXe; no XeGfx isolado não houve vídeo.
+- USB-C/DP: funcionou em experiência anterior com WhateverXe; no XeGfx V1C foi validada leitura DPCD por AUX nativo (TC1, DP rev. 1.4, HBR 2,7 Gb/s/lane, até quatro lanes), com limpeza e restauração de energia. Vídeo ainda não funciona. Investigação separada da linha HDMI beta.1.
 - Teclado interno e controle de brilho testados; BrightnessKeys e SSDT-PNLF são componentes relevantes.
 - Touchpad usa a cadeia VoodooI2C/VoodooPS2 conforme inventário histórico; validar gestos, estados de energia e mapa atual.
 - Webcam, leitor de cartões, Thunderbolt, docks e Continuity: testes específicos ainda deverão ser consolidados.

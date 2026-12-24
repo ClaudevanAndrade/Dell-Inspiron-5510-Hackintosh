@@ -23,7 +23,7 @@ Media Power Gating, RC6/RPS and Intel SST DSP shutdown after capture were valida
 
 Full sleep was intentionally disabled during investigation because of black-screen incidents; complete Sleep/Wake is not declared functional. Historical pmset, screensaver and idle-brightness changes were system-level, not necessarily EFI changes. Inspect pmset -g custom and actual policy before modifying it. Do not apply another installation's power settings blindly.
 
-WhateverXe freezes and panics involving RCS, fences, scheduler recovery and WindowServer watchdog drove Fence Trace, Reset Poll, Completion Cache and RecoveryFallback patches. V5.4 has not resolved every freeze. XeGfx V16 achieved HDMI video but has not undergone equivalent long-duration tests. Asphalt froze on the initial XeGfx profile; disabling 4x MSAA worked around an OrcaSlicer rendering issue.
+WhateverXe freezes and panics involving RCS, fences, scheduler recovery and WindowServer watchdog drove Fence Trace, Reset Poll, Completion Cache and RecoveryFallback patches. V5.4 has not resolved every freeze. XeGfx V16 achieved HDMI video; the longer V44D/E tests are documented below. Asphalt froze on the initial XeGfx profile; disabling 4x MSAA worked around an OrcaSlicer rendering issue.
 
 ## Development strategy
 
@@ -33,19 +33,34 @@ WhateverXe freezes and panics involving RCS, fences, scheduler recovery and Wind
 - Use physical picture plus screenshots, EDID/ELD, per-head counters, compute, audible playback and repeated hotplug evidence.
 - Keep scripts, source patches, UUIDs, checksums and results in appropriate component repositories; document and link them here. Do not redistribute third-party binaries/configs without license review.
 
-## Roadmap
+## XeGfx measurements — December 24, 2026
+
+| Profile and context | Average estimated package power | Observed temperature |
+|---|---:|---:|
+| Local XeGfx 0.1.6, HDMI active, short sample | 15.57 W | 86–92 °C |
+| WhateverXe 0.9.0, no HDMI, short settled sample | 3.80 W | 52–54 °C |
+| XeGfx beta.1 port, HDMI/audio active, short sample | 3.75 W | 57 °C |
+| V44C copy (A) | 3.80 W | 62.4 °C |
+| V44C primary direct flip (B) | 2.52 W | 58.2 °C |
+| V44C return to copy (A) | 3.36 W | 58.1 °C |
+
+The first three captures have different background workloads/configurations and do not isolate the cause. A/B/A used 25 two-second samples per phase, showing lower package power during flip (~30% relative to the average of the two copy phases) while HDMI/audio remained active with zero fallback. Temperature has inertia; this is not a controlled runtime, wall-power or universal savings measurement. B remains copied. PSR, DC5/DC6/DC9 and restoration after unplug are not validated; `debug.xefb_power=0` stays in the test profile.
+
+V44D 15 minutes and V44E 60 minutes passed with zero fallback and safe handback. V44F automated admission after boot; final result pending. Screensaver and unlock tested; actual sleep remains disabled.
+
+## Updated roadmap
 
 | Priority | Task | Completion criterion |
 |---|---|---|
-| 1 | Native XeGfx HDMI cold boot | Connected monitor works without helper or WindowServer restart |
-| 2 | Hotplug and video modes | Repeated connect/disconnect; real EDID; choose native 1360×768/alternate 1080p and supported refresh rates |
-| 3 | Native HDMI audio | macOS output, audible playback across supported screens, reconnect, internal audio preserved |
-| 4 | USB-C DisplayPort | External DP Alt Mode display, supported resolution/audio |
-| 5 | Multi-display cursor and stability | Correct rendering, pointer/windows, video and prolonged use without freezing |
-| 6 | MX450/NVOffload in XeGfx | Compute both GPUs and offload rendering presented through Iris |
-| 7 | Power and sleep | Comparative XeGfx audit, panel/HDMI/network/audio wake |
-| 8 | Fingerprint | Secure supported-application integration without pretending to be Touch ID or exposing credentials |
-| 9 | Remaining compatibility | Webcam, SD reader, Thunderbolt/docks, AirDrop/Continuity, bidirectional Bluetooth audio |
-| 10 | Generic EFI publication | Complete inventory, sanitized identifiers, validated OpenCore, license review and reproducibility |
+| 1 | Continuous zero-copy | V44F safe expiry; then opt-in continuous policy, handback, revocation, recovery and transitions |
+| 2 | HDMI power/scanout | Reduce B surface copies, repeated A/B/A; validate PSR/DC and restoration without interfering with primary panel |
+| 3 | HDMI compatibility | More sinks, multi-extension EDID, color/range, HDMI 2.0, resolutions/refresh, audio as advertised and latency |
+| 4 | Upstream integration | Follow [#11](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/11) and [#12](https://github.com/rodgod-rr/XeGfx-intel-drivers/pull/12); await next beta |
+| 5 | USB-C DisplayPort | Build on AUX/DPCD V1C, EDID via AUX, link training, video and reconnect when test monitor is available |
+| 6 | Wi-Fi/Bluetooth | Separate updates with EFI backup and renewed 802.1X, AWDL and Bluetooth validation |
+| 7 | Hybrid graphics/stability | Smoothness, media, MX450/NVOffload, both GPUs without regression; avoid duplicating upstream work |
+| 8 | Power/sleep | Comparative audit, sleep/wake and display recovery when safe to test |
+| 9 | Fingerprint and peripherals | Secure Goodix integration, webcam, SD, docks, Continuity |
+| 10 | Generic EFI | Inventory, sanitization, OpenCore validation and license/reproducibility review |
 
-Next lab: test another 32-inch Samsung with its own EDID. Do not assume identical modes or capabilities to the previously tested TV.
+Native boot, hotplug, image, sound and mode switching have been demonstrated on the tested displays but do not establish universal compatibility.

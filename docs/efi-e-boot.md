@@ -14,7 +14,9 @@ A configuração de testes foi preparada em 22/12/2026 no Fedora, preservando a 
 
 O perfil XeGfx utiliza um config baseado no perfil normal, com WhateverXe e outros drivers Intel concorrentes desabilitados, sem bloqueio do IONDRVSupport. O dispositivo gráfico recebe o identificador experimental 0xffff para o XeGfx. O picker OpenCore é mantido visível, com LauncherOption desabilitado no perfil de teste.
 
-Argumentos específicos do teste: `-xegfxteste xegfxboot=1 xegfxdual=0 -nvoff nvfb=0 nvaccel=0 -v`. Os argumentos anteriores de aceleração WhateverXe/NVIDIA foram removidos apenas da cópia experimental. Isso não constitui uma configuração completa nem instrução para copiar parâmetros de segurança de outra máquina.
+Argumentos iniciais específicos do teste (22/12): `-xegfxteste xegfxboot=1 xegfxdual=0 -nvoff nvfb=0 nvaccel=0 -v`. Os argumentos anteriores de aceleração WhateverXe/NVIDIA foram removidos apenas da cópia experimental. Isso não constitui uma configuração completa nem instrução para copiar parâmetros de segurança de outra máquina.
+
+Em 23/12 foi adicionado unicamente ao perfil experimental `-xegfxnoflip`, preservando os demais requisitos, para iniciar pelo caminho cópia. V44E valida admissão controlada de flip após os guards limparem. V44F é um wrapper local opcional e limitado a uma tentativa por boot; não altera a EFI nem é necessário para HDMI nativo. A expiração/retorno está validada na V44E, ainda em teste no boot automático V44F.
 
 O XeGfx instalado reside em `/Library/Extensions`, componentes gráficos em `/Library/GPUBundles` e parte do carregamento depende de `/Library/KernelCollections/AuxiliaryKernelExtensions.kc`. A EFI sozinha não contém todo o estado funcional do macOS. A instalação da coleção auxiliar foi ensaiada e validada antes da troca, preservando os demais identificadores de bundles (inclusive `com.apple.nke.rvi`). Backups das kexts substituídas e da coleção são obrigatórios.
 

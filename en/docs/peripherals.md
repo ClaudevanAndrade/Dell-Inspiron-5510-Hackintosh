@@ -7,7 +7,7 @@
 The Intel CNVi 8086:A0F0 device uses the itlwm/AirportItlwm ecosystem. Following 802.1X authentication problems with earlier builds, ForbiddenItlwm enabled connection and reconnection on home and enterprise networks.
 
 - November 2026: 0.7.0-alpha.4 validated WPA2-Enterprise PEAP/MSCHAPv2 (EAP-Success, RADIUS Access-Accept, DHCP and connectivity on reconnection).
-- December checkpoint: **ForbiddenItlwm 0.7.0-beta.3**, with successful enterprise network tests. Do not publish credentials, SSIDs, authentication domains, corporate certificates or IPs.
+- Historical December checkpoint: **ForbiddenItlwm 0.7.0-beta.3**, with successful enterprise network tests. On December 24 the loaded bundle reported 0.7.0 and verified AWDL build; no newer driver installed yet. Do not publish credentials, SSIDs, authentication domains, corporate certificates or IPs.
 - Earlier itlwm/AirportItlwm builds remain comparison references; do not enable competing drivers simultaneously. Check the actual EFI before updating.
 - The historical regional boot argument itlwm_cc=BR was preserved between profiles; reevaluate precise behavior and versions at every update.
 
@@ -31,13 +31,13 @@ References: [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelB
 |---|---|---|
 | Analog | Realtek 10EC:0236 ALC236 | AppleALC 1.9.8 and SimpleHDA 1.0.1 in inventory, layout 69 |
 | Internal microphones | Intel SST 8086:A0C8, 2 DMICs | TGLDmic 0.5.0 + HAL 0.5.0, SOF firmware |
-| Digital HDMI | Intel HDA display codec 8086:2812 | WhateverXe V5.3 validated; XeGfx V16 video only |
+| Digital HDMI | Intel HDA display codec 8086:2812 | WhateverXe V5.3 and XeGfx V43–V44E: native video/audio validated |
 
 The microphones are connected to the Intel SST DSP rather than the Realtek analog path. AppleALC alone did not enable DMIC capture. TGLDmic exposed 48-kHz stereo recording (recorded gain +8 dB), validated using QuickTime, Safari and voice calls. On-demand DSP startup and shutdown after capture were investigated and validated in the power project.
 
 IntelSSTDMIC was considered but did not automatically select a proven working Dell profile in the tests. Keep TGLDmic with HAL until comparative recording is validated. Do not confuse upstream changes with installed software.
 
-XeGfx has EDID audio capability and ELD construction evidence, but Core Audio output is not yet available. Do not classify XeGfx HDMI audio as working.
+XeGfx V43–V44E native audible HDMI output was confirmed on compatible displays, rearming after mode change or hotplug. Higher-capability audio formats and additional sinks still need tests. Internal audio is a separate path.
 
 References: [AppleALC](https://github.com/acidanthera/AppleALC), [SimpleHDA](https://github.com/laobamac/SimpleHDA), [TGLDmic](https://github.com/labrouss/TGLDmic), [Sound Open Firmware](https://github.com/thesofproject/sof).
 
@@ -55,7 +55,7 @@ Research references: [libfprint](https://gitlab.freedesktop.org/libfprint/libfpr
 
 - Custom USBMap in EFI inventory; each port/device needs individual test coverage.
 - USB-C: phone MTP and Samsung AKG USB audio headset confirmed on XeGfx on December 22. These verify USB transport, not DisplayPort.
-- USB-C/DP previously worked with WhateverXe, but no video on isolated XeGfx.
+- USB-C/DP previously worked with WhateverXe; XeGfx V1C validated native AUX DPCD read (TC1, DP rev. 1.4, HBR 2.7 Gb/s/lane, up to four lanes), with cleanup and power restoration. Video not yet functional; separate research from HDMI beta.1.
 - Internal keyboard and brightness tested; BrightnessKeys and SSDT-PNLF are relevant.
 - Touchpad uses VoodooI2C/VoodooPS2 according to historical inventory; validate gestures, power states and the actual map.
 - Webcam, card reader, Thunderbolt, docks and Continuity require dedicated validation.
