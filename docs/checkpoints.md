@@ -71,6 +71,18 @@ sysctl debug.xefb_hdmi_zerocopy_trial debug.xeaccel_iop_xe_flip_ok debug.xeaccel
 
 A confirmação V44E inclui `used=1 armed=0 failed=0 arms=36379`, `flipped=0 pending=0` e `stopped expiry return=1` antes da limpeza manual.
 
+## Checkpoint V46A e candidata V46B — 24/12
+
+| Bundle | UUID Mach-O | SHA-256 do executável |
+|---|---|---|
+| XeGfxIntelFB V46A | E73ECEC5-7B77-3895-96D1-13A077644887 | 44623a7b65c8a07c394c82967b7ba5c2a06b0514d8d66636884806505dcda309 |
+| XeGfxAccel V46A/V46B | 1A060F9C-3BC1-3AD7-802A-484A7CFAB72A | 6d87c00df756c147f7cca0e27c550d5c5351817e8afb6c2f8cef3ed5837cd68d |
+| XeGfxIntelFB V46B | EABF1E76-517B-32B3-BF33-91F8445C486B | 283b5ce4c63a6acb800da912369ae8487d86bb8a6ab8878c41c36915a987c519 |
+
+V46A checkpoint privado concluído após confirmação física das duas telas: `arms=1293`, `frames=868`, 57 mapas/desmapas, 811 hits, falhas zero, retorno A e B verificado. Na janela simultânea os dois endereços de scanout eram distintos. V46B mantém o Accel V46A, altera apenas o FB para admitir uma hora; compilação/boot aprovados, ensaio conjunto prolongado pendente. Os backups preservam AuxKC, quatro kexts, patches e coleta; sem publicação de binários ou logs brutos.
+
+Rede: os binários anteriores permanecem na EFI WhateverXe. No perfil XeGfx TESTE, ForbiddenItlwm 0.8.0-alpha.2 (bundle 0.8.0) e BTLEAdvFixup 0.9.15 carregaram com a nova identidade, com backup da EFI e somente as duas kexts substituídas.
+
 ## USB-C — DP V1C (investigação separada)
 
 Base 0.1.6; AUX/DPCD validado, DP revision 1.4, HBR 2,7 Gb/s por lane, até quatro lanes, ownership e energia restaurados. Vídeo não validado. Checkpoint privado independente; não misturar com HDMI beta.1.

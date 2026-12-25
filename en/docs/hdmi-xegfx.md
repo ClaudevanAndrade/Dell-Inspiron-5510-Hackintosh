@@ -90,11 +90,17 @@ The validated manual sequence involves XeGfx TESTE, EDID/clock probes, temporari
 | **V44E** | **3,600 s: 36,379 flips, zero fallback, `failed=0`, expiry `return=1` before manual cleanup, picture and audio confirmed.** |
 | V44F | Optional local startup service, no kext/EFI changes. Automatic 3,600 s session: 28,404 flips, zero fallback, expiry `return=1`, picture and audio preserved. |
 | V44G | Renewable 90 s lease; six physical renewals every 20 s, 3,519 flips, zero fallback. With heartbeat withheld, autonomous expiry and safe handback preceded script cleanup. |
-| **V44H** | **Automatic boot supervisor using unchanged V44G binaries. First boot: 14 renewals, 491 flips, `armed=1 failed=0`, active HDMI and audio. Extended use remains under observation.** |
+| **V44H** | **Automatic boot supervisor using unchanged V44G binaries. First boot: 14 renewals, 491 flips, `armed=1 failed=0`, active HDMI and audio. Later: 72 renewals and 18,325 flips; verified safe manual stop.** |
+| V45A–V45C | B telemetry, 1,056-page mapping and first isolated B flip; original surface restored and unmapped without errors. |
+| V45D–V45E | B stream: 164 and 1,396 direct frames respectively; V45E park/resume; safe handback. |
+| V45F | B-only 900 s: 26,014 direct frames, 26,021 maps/unmaps, zero failures; 52 parks, safe expiry, HDMI/audio active. |
+| V45G | Short B cache test: 529 direct frames, 440 hits, 89 maps/unmaps, no failures, cache drained after stop. Not proof of power savings. |
+| **V46A** | **Concurrent A+B for 25 s: 1,293 A flips, 868 B direct frames, 811 hits; 57 balanced maps/unmaps, no failures. Both progressed in the same 17-second interval (+925 A, +556 B) with distinct addresses; both original surfaces restored, picture/audio confirmed.** |
+| V46B | Built, signed and loaded; explicit 3,600-second paired admission. Physical one-hour test pending. |
 
 ### State and limitations
 
-The test profile starts with `-xegfxnoflip`, `debug.xefb_power=0` and boot guards preserved. Zero-copy is only admitted after readiness, keeping B isolated; mode/connection transitions and expiry revoke the session. V44H renews kernel admission every 20 s with 90 s expiry if the supervisor stops; waits up to approximately five minutes for readiness at boot, with no same-boot rearm. Native HDMI does not require this service. A direct flips only while admitted; B retains independent copy. HDMI picture and audio were verified in real use, including Samsung TVs and an eDP + Odyssey configuration. High refresh, broad format coverage and multichannel audio are not fully validated. Actual sleep is intentionally disabled; screensaver is not sleep/wake.
+The test profile starts with `-xegfxnoflip`, `debug.xefb_power=0` and boot guards preserved. Zero-copy is only admitted after readiness, keeping B isolated; mode/connection transitions and expiry revoke the session. V44H renews kernel admission every 20 s with 90 s expiry if the supervisor stops; waits up to approximately five minutes for readiness at boot, with no same-boot rearm. Native HDMI does not require this service. V44H is historical and disabled during V45/V46. V46A only admits A and B together by explicit authorization using a shared nonrenewable deadline. Both paths check ownership, disjoint GGTT ranges, geometry and health; fault, transition or expiry revokes the session and returns to copy. Continuous A+B boot supervision is not yet validated. HDMI picture and audio were verified in real use, including Samsung TVs and an eDP + Odyssey configuration. High refresh, broad format coverage and multichannel audio are not fully validated. Actual sleep is intentionally disabled; screensaver is not sleep/wake.
 
 V44C A/B/A test (25 two-second samples per phase): copy 3.80 W, flip 2.52 W, return to copy 3.36 W estimated package power. This is one sequence, not a battery-runtime claim or a fully isolated GPU benchmark. See [power and roadmap](power-and-roadmap.md).
 

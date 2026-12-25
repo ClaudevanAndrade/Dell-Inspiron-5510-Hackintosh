@@ -28,7 +28,7 @@ Technical documentation for a real-world Hackintosh and experimental development
 ## Two graphics paths
 
 - **Reference profile: WhateverXe 0.9.0 Custom Dell V5.4**, Graphics 0.4.6, NullMoth + NVOffload hybrid NVIDIA platform. Physical HDMI video and audio were validated in the V5.3 line and preserved in V5.4. Intel driver stability issues remain under investigation.
-- **Experimental profile: XeGfx 0.2.2-beta.1 + Dell HDMI V44G / V44H**, isolating Iris Xe with NVIDIA acceleration disabled. Native extended HDMI, audio, cold boot, hotplug and mode changes have been demonstrated. Internal-panel zero-copy validated in 60-minute sessions (36,379 and 28,404 flips, zero fallback), renewable lease with safe expiry in V44G, and automatic continuous admission at boot in V44H. First boot confirmed; extended runtime and external HDMI zero-copy remain pending. This is not an official release.
+- **Experimental profile: XeGfx 0.2.2-beta.1 + Dell HDMI V46A**, isolating Iris Xe with NVIDIA acceleration disabled. Native extended HDMI, audio, cold boot, hotplug and mode changes demonstrated. A zero-copy validated for 60 minutes and automatic admission in V44H; B for 15 minutes in V45F, with caching in V45G. V46A confirmed concurrent A+B zero-copy in a short hardware test (1,293 A flips, 868 B direct frames, no failures, safe handback). V46B built and loaded for a combined one-hour trial; continuous concurrent use remains pending. This is not an official release.
 
 The two profiles are not interchangeable. The reference and test EFIs use different boot arguments and GPU policies; XeGfx kexts also reside in the macOS auxiliary kernel collection.
 
@@ -40,13 +40,13 @@ The two profiles are not interchangeable. The reference and test EFIs use differ
 | Internal display / brightness | Working | Working; keyboard brightness responds |
 | Intel acceleration | Working with stability caveats | Metal 4 advertised; compute 16/16 correct; stage 7 |
 | MX450 / hybrid rendering | Validated via NullMoth and NVOffload | Disabled for isolation; integration pending |
-| HDMI video | Working on multiple displays | **V43–V44H: extended desktop, EDID modes and mode switching** |
+| HDMI video | Working on multiple displays | **V43–V46A: extended desktop, EDID modes, short concurrent A+B zero-copy test** |
 | HDMI audio | V5.3 playback and reconnect validated | Audible native HDMI audio; reconnect and mode-change rearm validated |
 | HDMI hotplug / boot | Validated in reference profile | Boot with cable, first post-boot connection and hotplug across tested displays |
 | USB-C DisplayPort video | Previously worked with WhateverXe | V1C: AUX/DPCD validated; video still pending |
 | USB-C data / USB audio | MTP and USB-C headset tested | Working; independent of DP Alt Mode |
-| Home Wi-Fi / 802.1X | Validated with ForbiddenItlwm | Network configuration preserved; retest per profile |
-| Bluetooth stereo | Validated with Bluetooth headsets | Configuration preserved |
+| Home Wi-Fi / 802.1X | Validated with ForbiddenItlwm | ForbiddenItlwm 0.8.0-alpha.2: home connection and initial AWDL validation; 802.1X on this version pending |
+| Bluetooth stereo | Validated with Bluetooth headsets | BTLEAdvFixup 0.9.15; Bluetooth/HDMI/internal audio switching confirmed |
 | Internal digital microphone | Validated with TGLDmic + HAL | Configuration preserved |
 | Analog audio | Layout 69 / AppleALC + SimpleHDA | Separate from HDMI; preserve |
 | Fingerprint | Goodix 1.0.0 app: enrollment and recognition validated | Not native Touch ID |
@@ -58,7 +58,7 @@ The two profiles are not interchangeable. The reference and test EFIs use differ
 
 - [EFI, OpenCore, boot profiles and backups](en/docs/efi-and-boot.md)
 - [Hybrid graphics: WhateverXe, NullMoth and NVOffload](en/docs/whateverxe-nvidia.md)
-- [HDMI and XeGfx: development V1–V44H](en/docs/hdmi-xegfx.md)
+- [HDMI and XeGfx: development V1–V46A](en/docs/hdmi-xegfx.md)
 - [Wi-Fi, Bluetooth, audio, microphone and fingerprint](en/docs/peripherals.md)
 - [Power, stability, methodology and roadmap](en/docs/power-and-roadmap.md)
 - [Checkpoints and verification](en/docs/checkpoints.md)

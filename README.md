@@ -28,7 +28,7 @@ Documentação técnica de um projeto de Hackintosh de uso real e desenvolviment
 ## Dois caminhos gráficos, com funções diferentes
 
 - **Perfil de referência: WhateverXe 0.9.0 Custom Dell V5.4**, Graphics 0.4.6, plataforma NVIDIA híbrida NullMoth + NVOffload. HDMI físico com imagem e áudio validados na linhagem V5.3 e preservados na V5.4. Há instabilidades do driver Intel ainda em investigação.
-- **Perfil experimental: XeGfx 0.2.2-beta.1 + Dell HDMI V44G / V44H**, isolado para testar a Iris Xe sem aceleração NVIDIA. HDMI nativo estendido, áudio, boot a frio, hotplug e troca de resolução já foram demonstrados. Zero-copy do painel interno validado em sessões de 60 minutos (36.379 e 28.404 flips, zero fallback), renovação com expiração segura na V44G e admissão contínua automática por boot na V44H. Primeiro boot confirmado; estabilidade prolongada e zero-copy do HDMI externo ainda pendentes. Não é release oficial.
+- **Perfil experimental: XeGfx 0.2.2-beta.1 + Dell HDMI V46A**, isolado para testar Iris Xe sem aceleração NVIDIA. HDMI nativo estendido, áudio, boot a frio, hotplug e modos demonstrados. Zero-copy A validado por 60 min e com admissão automática V44H; B validado por 15 min na V45F, com cache na V45G. V46A confirmou zero-copy simultâneo A+B em ensaio físico curto (1.293 flips A, 868 frames B, zero falhas e retorno seguro). V46B preparada e carregada para ensaio combinado de uma hora; uso contínuo simultâneo ainda pendente. Não é release oficial.
 
 Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes têm argumentos e políticas de GPU distintos; as kexts XeGfx residem na coleção auxiliar do macOS, não apenas na EFI.
 
@@ -40,13 +40,13 @@ Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes 
 | Tela interna / controle de brilho | Funcional | Funcional; teclado de brilho responde |
 | Aceleração Intel | Funcional com ressalvas de estabilidade | Metal 4 anunciado; compute 16/16 correto; estágio 7 |
 | MX450 / renderização híbrida | Validada com NullMoth e NVOffload | Desativada para os testes; integração pendente |
-| HDMI imagem | Funcional; múltiplos monitores/TVs testados | **V43–V44H: desktop estendido, modos EDID e troca de resolução** |
+| HDMI imagem | Funcional; múltiplos monitores/TVs testados | **V43–V46A: desktop estendido, modos EDID, zero-copy A+B em ensaio curto** |
 | HDMI áudio | Funcional na V5.3, com reconexões validadas | Áudio HDMI nativo audível, reconexão e rearme por modo validados |
 | HDMI hotplug / boot | Validado no perfil de referência | Boot com cabo e primeira conexão pós-boot, hotplug entre telas testadas |
 | USB-C vídeo DisplayPort | Funcionou em teste anterior com WhateverXe | V1C: AUX/DPCD validado; imagem ainda pendente |
 | USB-C dados / áudio USB | Dados MTP e fone USB-C testados no perfil XeGfx | Funcionam; independentes do DP Alt Mode |
-| Wi-Fi doméstico / 802.1X | Validado com ForbiddenItlwm | Configuração de rede preservada; revalidar por perfil |
-| Bluetooth estéreo | Validado com fones Bluetooth | Configuração preservada |
+| Wi-Fi doméstico / 802.1X | Validado com ForbiddenItlwm | ForbiddenItlwm 0.8.0-alpha.2: conexão doméstica e AWDL inicial validadas; 802.1X nesta versão pendente |
+| Bluetooth estéreo | Validado com fones Bluetooth | BTLEAdvFixup 0.9.15; troca Bluetooth/HDMI/interno confirmada |
 | Microfone digital interno | Validado com TGLDmic + HAL | Configuração preservada |
 | Áudio analógico | Layout 69 / AppleALC + SimpleHDA | Caminho separado do HDMI, preservar |
 | Impressão digital | Aplicativo Goodix 1.0.0: cadastro e reconhecimento validados | Não é Touch ID nativo |
@@ -58,7 +58,7 @@ Esses perfis não são intercambiáveis. A EFI de referência e a EFI de testes 
 
 - [EFI, OpenCore, perfis de boot e backup](docs/efi-e-boot.md)
 - [Gráficos híbridos: WhateverXe, NullMoth e NVOffload](docs/graficos-whateverxe-nvidia.md)
-- [HDMI e XeGfx: desenvolvimento V1–V44H](docs/hdmi-xegfx.md)
+- [HDMI e XeGfx: desenvolvimento V1–V46A](docs/hdmi-xegfx.md)
 - [Wi-Fi, Bluetooth, áudio, microfone e biometria](docs/perifericos.md)
 - [Energia, estabilidade, metodologia e roadmap](docs/energia-e-roadmap.md)
 - [Checkpoints e verificações](docs/checkpoints.md)
